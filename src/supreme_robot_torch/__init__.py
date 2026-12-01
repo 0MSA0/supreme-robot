@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import textwrap
 #import urllib.request
@@ -28,9 +29,24 @@ WEIGHTS_PATH = Path(__file__).resolve().parents[2] / "weights" / "gpt2-small-124
 
 def main() -> None:
     print("Hello from supreme-robot-torch!")
-    
+
+    # Distributed setup: torchrun sets RANK/LOCAL_RANK/WORLD_SIZE per process.
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    distributed = world_size > 1
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+
+    if distributed:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+        torch.distributed.init_process_group(
+            backend="nccl" if torch.cuda.is_available() else "gloo"
+        )
+        if rank == 0:
+            print(f"Distributed training: world_size={world_size}")
+
     tokenizer = tiktoken.get_encoding("gpt2")
-    
+
     # Training settings
     config = {
         "epochs": 1,
@@ -38,6 +54,8 @@ def main() -> None:
         "batch_size": 8,
         "weight_decay": 0.1,
         "data_loader_num_workers": 2,
+        "shuffle_seed": 69420,
+        "shuffle_buffer_size": 10000,
     }
 
     # Model settings
@@ -74,12 +92,14 @@ def main() -> None:
 
     loss_fn = torch.nn.CrossEntropyLoss()
 
+    # Shuffling is done per (rank, worker) shard inside the dataset so that
+    # every shard consumes a distinct order of the stream.
     data_stream = load_dataset(
         "Salesforce/wikitext",
         name="wikitext-103-raw-v1",
         split="train",
         streaming=True
-    ).shuffle(seed=69420, buffer_size=10000)
+    )
 
     dataloader = create_streaming_dataloader(
         hf_stream=data_stream,
@@ -89,7 +109,11 @@ def main() -> None:
         stride=gpt_config_124_m["context_length"],
         shuffle=False,
         drop_last=True,
-        num_workers=config["data_loader_num_workers"]
+        num_workers=config["data_loader_num_workers"],
+        rank=rank,
+        world_size=world_size,
+        seed=config["shuffle_seed"],
+        buffer_size=config["shuffle_buffer_size"]
     )
 
     train_model(model,
@@ -102,10 +126,14 @@ def main() -> None:
                 config,
                 save_path,
                 use_amp=True,
-                compile_model=True
+                compile_model=True,
+                rank=rank,
+                world_size=world_size,
+                local_rank=local_rank
     )
-    
-    test_text("Hello I am")
+
+    if not distributed or rank == 0:
+        test_text("Hello I am")
     
 
 def test_text(start_context: str) -> None:

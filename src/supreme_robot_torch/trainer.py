@@ -1,4 +1,6 @@
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
 import wandb
 
 
@@ -14,9 +16,16 @@ def train_model(
     save_path,
     use_amp=True,         # bf16 autocast -> Tensor Cores + FlashAttention
     compile_model=False,  # optional torch.compile
+    rank=0,
+    world_size=1,
+    local_rank=0,
 ):
-    # Get device
-    if torch.cuda.is_available():
+    distributed = world_size > 1 and dist.is_available() and dist.is_initialized()
+
+    # Get device (each rank trains on its own GPU when distributed)
+    if distributed and torch.cuda.is_available():
+        device = torch.device(f"cuda:{local_rank}")
+    elif torch.cuda.is_available():
         device = torch.device("cuda")
     elif torch.backends.mps.is_available():
         # Use PyTorch 2.9 or newer for stable mps results
@@ -28,7 +37,10 @@ def train_model(
     else:
         device = torch.device("cpu")
 
-    print(f"Using {device} device.")
+    if distributed:
+        print(f"[rank {rank}/{world_size}] Using {device} device.")
+    else:
+        print(f"Using {device} device.")
 
     model.to(device)
 
@@ -37,10 +49,26 @@ def train_model(
         # TF32 Tensor Cores for any remaining fp32 matmuls
         torch.set_float32_matmul_precision("high")
 
-    # Keep `model` uncompiled so state_dict keys have no "_orig_mod." prefix
-    fwd_model = torch.compile(model) if compile_model else model
+    # Wrap in DDP when distributed; `model` itself stays unwrapped so its
+    # state_dict keys have no "_orig_mod." / "_ddp." prefixes when saved.
+    train_module = model
+    if distributed:
+        device_ids = [local_rank] if device.type == "cuda" else None
+        train_module = DistributedDataParallel(model, device_ids=device_ids)
 
-    with wandb.init(project=wandb_project_name, config=wandb_config) as run:
+    # compile goes around the DDP wrapper (recommended order by PyTorch)
+    fwd_model = torch.compile(train_module) if compile_model else train_module
+
+    config = dict(wandb_config)
+    if distributed:
+        config.update(world_size=world_size, rank=rank)
+
+    # Only rank 0 reports to wandb; other ranks use a disabled run.
+    if distributed and rank != 0:
+        run = wandb.init(project=wandb_project_name, config=config, mode="disabled")
+    else:
+        run = wandb.init(project=wandb_project_name, config=config)
+    with run:
         global_step = 0
         for epoch in range(num_epochs):
             model.train()
@@ -66,6 +94,18 @@ def train_model(
                     predictions = torch.argmax(logits, dim=-1)
                     accuracy = (predictions == targets).float().mean().item()
 
+                # Average loss/accuracy across ranks so the logged values are
+                # global means, not just rank 0's shard. (Tensors live on the
+                # rank's device: NCCL requires GPU tensors, gloo uses CPU.)
+                loss_value = loss.item()
+                if distributed:
+                    loss_t = torch.tensor(loss_value, device=device)
+                    acc_t = torch.tensor(accuracy, device=device)
+                    dist.all_reduce(loss_t)
+                    dist.all_reduce(acc_t)
+                    loss_value = loss_t.item() / world_size
+                    accuracy = acc_t.item() / world_size
+
                 vram_gb = (
                     torch.cuda.memory_allocated(device) / (1024**3)
                     if device.type == "cuda"
@@ -73,7 +113,7 @@ def train_model(
                 )
 
                 run.log({
-                    "train/loss": loss.item(),
+                    "train/loss": loss_value,
                     "train/accuracy": accuracy,
                     "train/learning_rate": optimizer.param_groups[0]["lr"],
                     "system/vram_allocated_gb": vram_gb,
@@ -86,10 +126,15 @@ def train_model(
 
         run.finish()
 
-        torch.save(
-            {
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-            },
-            save_path,
-        )
+        if not distributed or rank == 0:
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                },
+                save_path,
+            )
+
+        if distributed:
+            dist.barrier()
+            dist.destroy_process_group()
