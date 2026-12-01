@@ -1,5 +1,7 @@
 import torch.nn as nn
 
+from .residual_projection import ResidualProjection
+
 
 class FeedForward(nn.Module):
     def __init__(self, cfg):
@@ -7,7 +9,8 @@ class FeedForward(nn.Module):
         self.layers = nn.Sequential(
             nn.Linear(cfg["emb_dim"], 4 * cfg["emb_dim"]),
             nn.GELU(approximate="tanh"),  # same formula as the old custom GELU
-            nn.Linear(4 * cfg["emb_dim"], cfg["emb_dim"]),
+            # scaled init, see SupremeGPTModel
+            ResidualProjection(4 * cfg["emb_dim"], cfg["emb_dim"]),
         )
 
     def forward(self, x):
