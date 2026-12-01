@@ -1,6 +1,8 @@
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .residual_projection import ResidualProjection
+
 
 class SupremeMultiHeadAttention(nn.Module):
     def __init__(
@@ -30,7 +32,7 @@ class SupremeMultiHeadAttention(nn.Module):
         self.W_key = nn.Linear(d_in, d_k, bias=qkv_bias)
         self.W_query = nn.Linear(d_in, d_k, bias=qkv_bias)
         self.W_value = nn.Linear(d_in, d_k, bias=qkv_bias)
-        self.out_proj = nn.Linear(d_k, d_out)
+        self.out_proj = ResidualProjection(d_k, d_out)  # scaled init, see SupremeGPTModel
 
     def forward(self, x):
         b, num_tokens, _ = x.shape
