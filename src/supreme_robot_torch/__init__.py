@@ -24,6 +24,8 @@ __all__ = [
     "train_model"
 ]
 
+WEIGHTS_PATH = Path(__file__).resolve().parents[2] / "weights" / "gpt2-small-124M.pth"
+
 def main() -> None:
     print("Hello from supreme-robot-torch!")
     
@@ -52,7 +54,7 @@ def main() -> None:
 
     wandb_project_name = "supreme-robot-torch"
 
-    save_path = Path(__file__).resolve().parents[2] / "weights" / "gpt2-small-124M.pth"
+    save_path = WEIGHTS_PATH
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
     model = SupremeGPTModel(gpt_config_124_m)
@@ -142,16 +144,20 @@ def test_text(start_context: str) -> None:
     print("Output: ", decoded_text_untrained)
 
     #weights_url = "https://huggingface.co/rasbt/gpt2-from-scratch-pytorch/resolve/main/gpt2-small-124M.pth"
-    weights_path = Path(__file__).resolve().parent / "weights" / "gpt2-small-124M.pth"
+    weights_path = WEIGHTS_PATH
 
     if not weights_path.exists():
         #print(f"Downloading weights from {weights_url}...")
         #weights_path.parent.mkdir(parents=True, exist_ok=True)
         #urllib.request.urlretrieve(weights_url, weights_path)
         print(f"Error: Weights file not found at {weights_path}. Please ensure the weights file is present.")
-        exit(1)
+        raise SystemExit(1)
 
-    state_dict = normalize_state_dict(torch.load(weights_path, map_location=device))
+    checkpoint = torch.load(weights_path, map_location=device)
+    # Training checkpoints wrap the weights; plain state dicts (e.g. downloaded GPT-2) don't
+    if "model_state_dict" in checkpoint:
+        checkpoint = checkpoint["model_state_dict"]
+    state_dict = normalize_state_dict(checkpoint)
 
     trained_model = SupremeGPTModel(gpt_config_124_m).to(device)
     trained_model.load_state_dict(state_dict, strict=True)
