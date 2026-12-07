@@ -42,12 +42,23 @@ def warmup_cosine_schedule(optimizer, warmup_steps, total_steps, min_lr_ratio=0.
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
 
 
+IGNORE_INDEX = -100  # targets with this value count for neither loss nor accuracy
+
+
+def set_loader_epoch(loader, epoch):
+    """New shuffle order per epoch: streaming datasets shuffle themselves, map
+    datasets are shuffled by a DistributedSampler."""
+    for obj in (loader.dataset, getattr(loader, "sampler", None)):
+        set_epoch = getattr(obj, "set_epoch", None)
+        if set_epoch is not None:
+            set_epoch(epoch)
+
+
 def count_steps_per_epoch(train_loader, grad_accum_steps, device, distributed):
     """Count optimizer steps in one epoch by running through the data once
     (tokenization only, no GPU work). Ranks stop together when the first one
     runs out (see train_model), so the minimum over ranks counts."""
-    if hasattr(train_loader.dataset, "set_epoch"):
-        train_loader.dataset.set_epoch(0)
+    set_loader_epoch(train_loader, 0)
     n_batches = sum(1 for _ in train_loader)
     if distributed:
         t = torch.tensor(n_batches, device=device)
@@ -72,9 +83,11 @@ def evaluate(model, loader, device, amp_enabled, distributed):
             logits = model(in_batch)
         logits = logits.float().view(-1, logits.size(-1))
         targets = out_batch.view(-1)
-        totals[0] += F.cross_entropy(logits, targets, reduction="sum")
-        totals[1] += (logits.argmax(dim=-1) == targets).sum()
-        totals[2] += targets.numel()
+        counted = targets != IGNORE_INDEX
+        totals[0] += F.cross_entropy(logits, targets, reduction="sum",
+                                     ignore_index=IGNORE_INDEX)
+        totals[1] += ((logits.argmax(dim=-1) == targets) & counted).sum()
+        totals[2] += counted.sum()
 
     if distributed:
         dist.all_reduce(totals)
@@ -222,8 +235,7 @@ def train_model(
     stopped = False  # True once stop_at has passed
     with run:
         for epoch in range(start_epoch, num_epochs):
-            if hasattr(train_loader.dataset, "set_epoch"):
-                train_loader.dataset.set_epoch(epoch)
+            set_loader_epoch(train_loader, epoch)
 
             model.train()
             optimizer.zero_grad(set_to_none=True)
@@ -289,7 +301,9 @@ def train_model(
                 if log_this_step:
                     with torch.no_grad():
                         stats[0] += loss.detach().float()
-                        stats[1] += (logits.argmax(dim=-1) == targets).float().mean()
+                        counted = targets != IGNORE_INDEX
+                        correct = (logits.argmax(dim=-1) == targets) & counted
+                        stats[1] += correct.sum() / counted.sum().clamp(min=1)
 
                 if not last_micro_step:
                     continue

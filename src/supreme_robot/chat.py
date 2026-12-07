@@ -4,13 +4,19 @@
     supreme-robot-chat --run-name 1234
     python -m supreme_robot.chat --mode complete
 
-The model is a base (pre-trained only) GPT, so "chat" is a plain transcript
-the model continues:
+Modes:
 
-    <system prompt>
+  chat      for a base (pre-trained only) GPT: a plain transcript it continues
 
-    User: hi
-    Assistant: <the model writes here, until it starts a new "User:" line>
+                <system prompt>
+
+                User: hi
+                Assistant: <the model writes here, until it starts a new "User:" line>
+
+  instruct  for an instruction fine-tuned model (supreme_robot.finetune): each
+            message is one instruction in the Alpaca prompt format it was
+            trained on, without earlier turns. The default for such checkpoints.
+  complete  the model continues your text
 
 Type /help in the chat for the commands.
 """
@@ -28,14 +34,20 @@ import torch
 from .checkpoints import find_latest_checkpoint
 from .config import CHECKPOINT_ROOT, WEIGHTS_PATH, default_run_name
 from .device import get_device
-from .generate import load_weights, stream_tokens
+from .generate import load_weights_file, stream_tokens
 from .gpt_model import SupremeGPTModel
+from .instruct_data import END_OF_TEXT, format_example
 from .streaming_data_loader import get_tokenizer
 
 DEFAULT_SYSTEM = ("The following is a conversation between a curious user and "
                   "a helpful, friendly AI assistant.")
-END_OF_TEXT = 50256  # <|endoftext|> of the GPT-2 tokenizer
-CHAT_STOPS = ("\nUser:", "\nAssistant:", "\n\n\n")
+MODES = ("chat", "instruct", "complete")
+STOPS = {
+    "chat": ("\nUser:", "\nAssistant:", "\n\n\n"),
+    # Should end with <|endoftext|>; this catches it starting a new prompt
+    "instruct": ("\n### Instruction", "\n### Input", "\n### Response"),
+    "complete": (),
+}
 
 
 # ── terminal styling ─────────────────────────────────────────────────────────
@@ -121,6 +133,9 @@ class ChatSession:
         if self.mode == "complete":
             ids = self.tokenizer.encode(user_text, allowed_special={"<|endoftext|>"})
             return ids[-self.prompt_budget():]
+        if self.mode == "instruct":
+            prompt, _ = format_example({"instruction": user_text.strip(), "output": ""})
+            return self.tokenizer.encode(prompt)[-self.prompt_budget():]
 
         turns = list(self.turns)
         while True:
@@ -146,7 +161,8 @@ class ChatSession:
         st = self.style
         ids = self.build_prompt(user_text)
         idx = torch.tensor(ids, dtype=torch.long).unsqueeze(0)
-        stops = CHAT_STOPS if self.mode == "chat" else ()
+        stops = STOPS[self.mode]
+        bullet = self.mode != "complete"  # answer shown as a ⏺ item
 
         spinner = Spinner(st).start()
         generated, emitted = [], ""
@@ -158,9 +174,9 @@ class ChatSession:
             nonlocal emitted
             if not emitted:
                 spinner.stop()
-                sys.stdout.write(st("⏺ ", "orange") if self.mode == "chat" else "")
+                sys.stdout.write(st("⏺ ", "orange") if bullet else "")
             # Indent continuation lines under the bullet
-            sys.stdout.write(text.replace("\n", "\n  ") if self.mode == "chat" else text)
+            sys.stdout.write(text.replace("\n", "\n  ") if bullet else text)
             sys.stdout.flush()
             emitted += text
 
@@ -173,7 +189,7 @@ class ChatSession:
                     break
                 generated.append(token)
                 text = self.tokenizer.decode(generated)
-                if self.mode == "chat":
+                if bullet:
                     text = text.lstrip()
 
                 cut = min((text.find(s) for s in stops if s in text), default=-1)
@@ -186,7 +202,7 @@ class ChatSession:
             else:
                 # Ran out of tokens: show what was held back
                 text = self.tokenizer.decode(generated)
-                text = text.lstrip() if self.mode == "chat" else text
+                text = text.lstrip() if bullet else text
                 if len(text) > len(emitted):
                     show(text[len(emitted):])
         except KeyboardInterrupt:
@@ -223,8 +239,8 @@ class ChatSession:
             self.turns.clear()
             self.note("Conversation cleared.")
         elif name == "mode":
-            if arg not in ("chat", "complete"):
-                self.note(f"mode is {self.mode}; use /mode chat or /mode complete")
+            if arg not in MODES:
+                self.note(f"mode is {self.mode}; use /mode " + "|".join(MODES))
             else:
                 self.mode = arg
                 self.note(f"mode set to {arg}")
@@ -252,7 +268,7 @@ class ChatSession:
         elif name == "history":
             self.print_history()
         elif name == "retry":
-            if self.mode != "chat" or not self.turns:
+            if self.mode == "complete" or not self.turns:
                 self.note("Nothing to retry.")
             else:
                 user, _ = self.turns.pop()
@@ -303,8 +319,12 @@ class ChatSession:
             print(st("│", "orange") + " " + text + " " * max(0, width - 1 - length) + st("│", "orange"))
         print(st("╰" + "─" * width + "╯", "orange"))
         print()
-        print(st(" Tips: this is a small base model, so expect it to ramble. "
-                 "Try /mode complete\n to let it continue your text instead of chatting.", "gray"))
+        if self.mode == "instruct":
+            print(st(" Instruction-tuned model: each message is answered on its own, "
+                     "without the\n earlier turns.", "gray"))
+        else:
+            print(st(" Tips: this is a small base model, so expect it to ramble. "
+                     "Try /mode complete\n to let it continue your text instead of chatting.", "gray"))
         print()
 
     def print_help(self):
@@ -313,7 +333,7 @@ class ChatSession:
             ("/help", "show this help"),
             ("/clear", "start a new conversation"),
             ("/retry", "sample the last answer again"),
-            ("/mode chat|complete", "chat transcript, or plain text continuation"),
+            ("/mode chat|instruct|complete", "transcript, Alpaca instruction, or text continuation"),
             ("/temp <t>", "sampling temperature (0 = greedy)"),
             ("/topk <k>|off", "sample only from the k most likely tokens"),
             ("/max <n>", "max new tokens per answer"),
@@ -325,7 +345,7 @@ class ChatSession:
             ("ctrl+c while writing", "interrupt the answer"),
         ]
         for cmd, desc in rows:
-            print("  " + st(f"{cmd:<22}", "cyan") + st(desc, "gray"))
+            print("  " + st(f"{cmd:<30}", "cyan") + st(desc, "gray"))
 
     def print_settings(self):
         st = self.style
@@ -373,7 +393,7 @@ class ChatSession:
                 continue
 
             answer = self.respond(line)
-            if self.mode == "chat":
+            if self.mode != "complete":
                 self.turns.append((line.strip(), answer))
             print()
         print(self.style("Goodbye!", "gray"))
@@ -443,7 +463,8 @@ def parse_args(argv=None):
                         "falls back to the pretrained GPT-2 weights")
     p.add_argument("--checkpoint-dir", default=None,
                    help="folder with checkpoint_v*.pth files; overrides --run-name")
-    p.add_argument("--mode", choices=("chat", "complete"), default="chat")
+    p.add_argument("--mode", choices=MODES, default=None,
+                   help="default: instruct for fine-tuned checkpoints, else chat")
     p.add_argument("--system", default=DEFAULT_SYSTEM, help="system prompt in chat mode")
     p.add_argument("--temperature", type=float, default=0.8, help="0 = greedy")
     p.add_argument("--top-k", type=int, default=50)
@@ -461,13 +482,15 @@ def main(argv=None):
 
     checkpoint_dir = args.checkpoint_dir or CHECKPOINT_ROOT / args.run_name
     print(style("Loading model…", "gray"))
-    # load_weights prints which file it loads
-    state_dict, model_config = load_weights(checkpoint_dir)
+    source = find_latest_checkpoint(checkpoint_dir) or WEIGHTS_PATH
+    # load_weights_file prints which file it loads
+    state_dict, model_config, meta = load_weights_file(source)
     model = SupremeGPTModel(model_config)
     model.load_state_dict(state_dict, strict=True)
     model.to(get_device()).eval()
     del state_dict
-    source = find_latest_checkpoint(checkpoint_dir) or WEIGHTS_PATH
+    if args.mode is None:
+        args.mode = "instruct" if meta.get("prompt_format") == "alpaca" else "chat"
 
     args.max_new_tokens = min(args.max_new_tokens, model_config["context_length"] - 1)
     _setup_readline()

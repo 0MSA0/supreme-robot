@@ -26,6 +26,10 @@
 # Multi-node: --nodes plus --gres per node, on a partition with that many nodes:
 #   DACHS:        sbatch --partition=gpu1 --nodes=4 --gres=gpu:1 slurmScript.sh ...
 #   bwUniCluster: sbatch --partition=gpu_h100 --nodes=2 --gres=gpu:4 slurmScript.sh ...
+# Instruction fine-tuning instead of pre-training: set ENTRY (options: uv run
+# python -m supreme_robot.finetune --help), e.g. starting from run "medium":
+#   DATA_DIR=<workspace>/data ENTRY=supreme_robot.finetune sbatch slurmScript.sh \
+#       --base medium --dataset alpaca --run-name sft-medium
 # Same --run-name again resumes that run (default: the job ID, i.e. a new run).
 # Shortly before --time runs out (--stop-margin, default 10 min) training saves
 # a checkpoint and stops; submit again with the same --run-name to continue.
@@ -94,4 +98,4 @@ srun --nodes="$NNODES" --ntasks-per-node=1 --cpus-per-task="${SLURM_CPUS_PER_TAS
         --rdzv_id="${SLURM_JOB_ID:-local}" \
         --rdzv_backend=c10d \
         --rdzv_endpoint="${RDZV_HOST}:${RDZV_PORT}" \
-        --module supreme_robot "$@"
+        --module "${ENTRY:-supreme_robot}" "$@"

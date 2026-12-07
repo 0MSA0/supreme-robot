@@ -39,8 +39,17 @@ def test_text(start_context, checkpoint_dir=None):
 def load_weights(checkpoint_dir):
     """(state_dict, model_config) from the newest checkpoint in checkpoint_dir,
     else from the pretrained GPT-2 small weights."""
+    state_dict, model_config, _ = load_weights_file(
+        find_latest_checkpoint(checkpoint_dir) or WEIGHTS_PATH)
+    return state_dict, model_config
+
+
+def load_weights_file(path):
+    """(state_dict, model_config, meta) from a training checkpoint or the
+    downloaded GPT-2 weights. meta: the checkpoint's other entries without
+    the optimizer state (e.g. "prompt_format" after fine-tuning), {} for the
+    GPT-2 weights."""
     #weights_url = "https://huggingface.co/rasbt/gpt2-from-scratch-pytorch/resolve/main/gpt2-small-124M.pth"
-    path = find_latest_checkpoint(checkpoint_dir) or WEIGHTS_PATH
     print(f"Loading weights from {path}")
     if not path.exists():
         print(f"Error: Weights file not found at {path}. Please ensure the weights file is present.")
@@ -51,8 +60,10 @@ def load_weights(checkpoint_dir):
     # downloaded GPT-2 weights are a plain state dict of GPT-2 small
     if "model_state_dict" in checkpoint:
         model_config = checkpoint.get("model_config", MODEL_CONFIGS["gpt2-small"])
-        return normalize_state_dict(checkpoint["model_state_dict"]), model_config
-    return normalize_state_dict(checkpoint), MODEL_CONFIGS["gpt2-small"]
+        meta = {k: v for k, v in checkpoint.items()
+                if not k.endswith("_state_dict") and k != "model_config"}
+        return normalize_state_dict(checkpoint["model_state_dict"]), model_config, meta
+    return normalize_state_dict(checkpoint), MODEL_CONFIGS["gpt2-small"], {}
 
 
 @torch.no_grad()

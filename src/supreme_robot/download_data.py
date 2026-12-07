@@ -1,5 +1,6 @@
 """Download everything training needs from the internet to a local folder:
-the dataset's parquet files and the GPT-2 tokenizer files.
+the dataset's parquet files, the GPT-2 tokenizer files and the instruction
+datasets for fine-tuning.
 
 Run this on a machine with internet (e.g. the cluster's login node), then set
 DATA_DIR to the same folder for training, so compute nodes need no internet:
@@ -13,6 +14,11 @@ from pathlib import Path
 
 from huggingface_hub import snapshot_download
 
+from supreme_robot.instruct_data import (
+    INSTRUCT_DATASETS,
+    INSTRUCT_SUBDIR,
+    download_instruct_dataset,
+)
 from supreme_robot.streaming_data_loader import (
     DATASET_CONFIG,
     DATASET_REPO,
@@ -42,6 +48,11 @@ def main() -> None:
     os.environ.pop("TIKTOKEN_CACHE_DIR", None)
     get_tokenizer()
     print(f"Cached the GPT-2 tokenizer in {Path(data_dir) / TOKENIZER_SUBDIR}")
+
+    # Where supreme_robot.finetune looks for them (see load_instruct_data)
+    for name in INSTRUCT_DATASETS:
+        path = download_instruct_dataset(name, Path(data_dir) / INSTRUCT_SUBDIR)
+        print(f"Downloaded instruction dataset '{name}' to {path}")
 
     print(f"Train with: export DATA_DIR={data_dir}")
 
