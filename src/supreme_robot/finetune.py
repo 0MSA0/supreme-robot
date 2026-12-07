@@ -6,10 +6,13 @@ multi-GPU. All options: --help.
     python -m supreme_robot.finetune --dataset small --run-name sft-test
     # after pre-training: newest checkpoint of run "medium", Alpaca (52k)
     python -m supreme_robot.finetune --base medium --dataset alpaca --run-name sft-medium
+    # multi-turn conversations, trained on the assistant answers only
+    python -m supreme_robot.finetune --base medium --dataset ultrachat --mask-prompt \\
+        --run-name sft-chat
 
 The fine-tuned model is saved like a pre-training run (CHECKPOINT_ROOT/<run
 name>), so `supreme-robot-chat --run-name <run name>` talks to it; the chat
-sees from the checkpoint that it expects the Alpaca prompt format.
+sees from the checkpoint which prompt format (alpaca or chat) it expects.
 """
 
 import argparse
@@ -28,9 +31,9 @@ from .instruct_data import (
     END_OF_TEXT,
     IGNORE_INDEX,
     INSTRUCT_DATASETS,
-    PROMPT_FORMAT,
     InstructionDataset,
     create_instruct_dataloader,
+    encode_conversations,
     format_example,
     load_instruct_data,
     split_data,
@@ -69,10 +72,12 @@ def parse_args(argv=None):
     data = p.add_argument_group("data")
     data.add_argument("--dataset", default="small",
                       help=f"one of {sorted(INSTRUCT_DATASETS)}, or a JSON file "
-                           "with a list of {instruction, input, output} entries")
+                           "with a list of {instruction, input, output} entries "
+                           "or of {messages: [{role, content}, ...]} conversations")
     data.add_argument("--mask-prompt", action="store_true",
-                      help="train only on the response tokens, not on the "
-                           "instruction (prompt) tokens")
+                      help="train only on the answers (response / assistant "
+                           "messages), not on the instruction, system and user "
+                           "tokens; recommended for conversations")
     data.add_argument("--max-length", type=int, default=None,
                       help="cut longer examples to this many tokens; default: "
                            "the model's context length")
@@ -148,13 +153,19 @@ def main(argv=None):
     assert tokenizer.n_vocab == model_config["vocab_size"]
     max_length = min(args.max_length or model_config["context_length"],
                      model_config["context_length"])
-    train_data, val_data, test_data = split_data(load_instruct_data(args.dataset), args.seed)
-    train_set = InstructionDataset(train_data, tokenizer, max_length)
-    val_set = InstructionDataset(val_data, tokenizer, max_length)
-    log(f"Dataset '{args.dataset}': {len(train_set)} train, {len(val_set)} val, "
-        f"{len(test_data)} test examples"
-        + (f" ({train_set.dropped + val_set.dropped} dropped: prompt longer than "
-           f"{max_length} tokens)" if train_set.dropped + val_set.dropped else ""))
+    data, prompt_format = load_instruct_data(args.dataset)
+    train_data, val_data, test_data = split_data(data, args.seed)
+    del data
+    train_set = InstructionDataset(train_data, tokenizer, max_length, prompt_format)
+    val_set = InstructionDataset(val_data, tokenizer, max_length, prompt_format)
+    del train_data, val_data  # the token ids are all that is needed now
+    dropped = train_set.dropped + val_set.dropped
+    truncated = train_set.truncated + val_set.truncated
+    log(f"Dataset '{args.dataset}' ({prompt_format} format): {len(train_set)} train, "
+        f"{len(val_set)} val, {len(test_data)} test examples"
+        + (f"; {dropped} dropped (first answer starts after {max_length} tokens)"
+           if dropped else "")
+        + (f"; {truncated} cut to {max_length} tokens" if truncated else ""))
 
     common = dict(rank=rank, world_size=world_size, seed=args.seed,
                   mask_prompt=args.mask_prompt)
@@ -211,7 +222,7 @@ def main(argv=None):
             "model_config": model_config,
             "args": vars(args),
             "base_weights": str(base_path),
-            "prompt_format": PROMPT_FORMAT,  # tells the chat how to prompt it
+            "prompt_format": prompt_format,  # tells the chat how to prompt it
         },
         checkpoint_every=args.checkpoint_every or None,
         stop_at=stop_at,
@@ -225,10 +236,10 @@ def main(argv=None):
         # 5. Evaluate: answers to instructions the model has not seen
         path = checkpoint_dir / "test_responses.json"
         results = generate_responses(model, tokenizer, test_data[:args.eval_responses],
-                                     model_config["context_length"])
+                                     model_config["context_length"], prompt_format)
         path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
         for entry in results[:3]:
-            print("\n" + "─" * 60 + "\n" + format_example(entry)[0]
+            print("\n" + "─" * 60 + "\n" + entry["prompt"]
                   + f"\n[expected]\n{entry['output']}\n[model]\n{entry['model_response']}")
         print(f"\nSaved {len(results)} test responses to {path}")
 
@@ -242,22 +253,35 @@ def _quiet_load(path):
 
 
 @torch.no_grad()
-def generate_responses(model, tokenizer, entries, context_length, max_new_tokens=256):
-    """Copies of entries with the model's greedy answer as "model_response"."""
+def generate_responses(model, tokenizer, entries, context_length, prompt_format,
+                       max_new_tokens=256):
+    """The model's greedy answers to test entries: dicts with the "prompt"
+    text, the expected "output" and the "model_response". A conversation is
+    answered at its first assistant message, from the messages before it."""
     model.eval()
     device = next(model.parameters()).device
     results = []
     started = time.perf_counter()
     for entry in entries:
-        prompt, _ = format_example(entry)
-        ids = tokenizer.encode(prompt)[-(context_length - 1):]
+        if prompt_format == "chat":
+            messages = entry["messages"]
+            first = next(i for i, m in enumerate(messages) if m["role"] == "assistant")
+            ids, _ = encode_conversations([messages[:first]], tokenizer,
+                                          add_generation_prompt=True)[0]
+            record = {"messages": messages[:first], "output": messages[first]["content"]}
+        else:
+            prompt, _ = format_example(entry)
+            ids = tokenizer.encode_ordinary(prompt)
+            record = dict(entry)
+        ids = ids[-(context_length - 1):]
         idx = torch.tensor(ids, device=device).unsqueeze(0)
         new = []
         for token in stream_tokens(model, idx, max_new_tokens, context_length, temperature=0):
             if token == END_OF_TEXT:
                 break
             new.append(token)
-        results.append({**entry, "model_response": tokenizer.decode(new).strip()})
+        results.append({**record, "prompt": tokenizer.decode(ids),
+                        "model_response": tokenizer.decode(new).strip()})
     print(f"Generated {len(results)} test responses in {time.perf_counter() - started:.0f}s")
     return results
 

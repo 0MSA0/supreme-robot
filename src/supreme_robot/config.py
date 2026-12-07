@@ -4,6 +4,8 @@ import argparse
 import os
 from pathlib import Path
 
+from .streaming_data_loader import DEFAULT_PRETRAIN_DATASET, PRETRAIN_DATASETS
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Each run writes its checkpoints into its own folder CHECKPOINT_ROOT/<run name>
@@ -80,6 +82,9 @@ def parse_args(argv=None):
     train.add_argument("--no-compile", action="store_true", help="disable torch.compile")
 
     data = p.add_argument_group("data")
+    data.add_argument("--dataset", choices=PRETRAIN_DATASETS, default=DEFAULT_PRETRAIN_DATASET,
+                      help="pre-training dataset (local copy from DATA_DIR, else "
+                           "streamed from the Hugging Face Hub)")
     data.add_argument("--num-workers", type=int, default=2, help="DataLoader workers")
     data.add_argument("--shuffle-seed", type=int, default=69420)
     data.add_argument("--shuffle-buffer-size", type=int, default=10000)

@@ -33,7 +33,8 @@ def main(argv=None):
     log = print if rank == 0 else lambda *a, **k: None  # only rank 0 prints
 
     checkpoint_dir = CHECKPOINT_ROOT / args.run_name
-    log(f"Run '{args.run_name}', model {args.model}, checkpoints in {checkpoint_dir}")
+    log(f"Run '{args.run_name}', model {args.model}, dataset {args.dataset}, "
+        f"checkpoints in {checkpoint_dir}")
 
     # 1. Batch: how many micro-batches make up one optimizer step
     context_length = model_config["context_length"]
@@ -53,7 +54,7 @@ def main(argv=None):
 
     def make_loader(split, num_workers):
         return create_streaming_dataloader(
-            hf_stream=load_text_stream(split),
+            hf_stream=load_text_stream(split, args.dataset),
             tokenizer=tokenizer,
             batch_size=args.micro_batch_size,
             max_length=context_length,

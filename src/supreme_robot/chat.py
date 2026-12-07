@@ -13,7 +13,12 @@ Modes:
                 User: hi
                 Assistant: <the model writes here, until it starts a new "User:" line>
 
-  instruct  for an instruction fine-tuned model (supreme_robot.finetune): each
+  conversation
+            for a model fine-tuned on conversations (supreme_robot.finetune
+            with ultrachat, smoltalk, ...): the whole conversation in the
+            chat format it was trained on (see instruct_data). The default
+            for such checkpoints.
+  instruct  for a model fine-tuned on instructions (alpaca, ...): each
             message is one instruction in the Alpaca prompt format it was
             trained on, without earlier turns. The default for such checkpoints.
   complete  the model continues your text
@@ -36,15 +41,22 @@ from .config import CHECKPOINT_ROOT, WEIGHTS_PATH, default_run_name
 from .device import get_device
 from .generate import load_weights_file, stream_tokens
 from .gpt_model import SupremeGPTModel
-from .instruct_data import END_OF_TEXT, format_example
+from .instruct_data import CHAT_STOPS, END_OF_TEXT, encode_conversations, format_example
 from .streaming_data_loader import get_tokenizer
 
+# System prompt of the chat mode when none is given; the conversation mode
+# has none by default (models fine-tuned on conversations without one, e.g.
+# UltraChat, never saw one)
 DEFAULT_SYSTEM = ("The following is a conversation between a curious user and "
                   "a helpful, friendly AI assistant.")
-MODES = ("chat", "instruct", "complete")
+MODES = ("chat", "conversation", "instruct", "complete")
+# Default mode for a checkpoint's prompt format (from supreme_robot.finetune)
+MODE_FOR_FORMAT = {"alpaca": "instruct", "chat": "conversation"}
 STOPS = {
     "chat": ("\nUser:", "\nAssistant:", "\n\n\n"),
-    # Should end with <|endoftext|>; this catches it starting a new prompt
+    # These should end with <|endoftext|>; the stops catch them starting
+    # a new prompt or turn
+    "conversation": CHAT_STOPS,
     "instruct": ("\n### Instruction", "\n### Input", "\n### Response"),
     "complete": (),
 }
@@ -135,15 +147,25 @@ class ChatSession:
             return ids[-self.prompt_budget():]
         if self.mode == "instruct":
             prompt, _ = format_example({"instruction": user_text.strip(), "output": ""})
-            return self.tokenizer.encode(prompt)[-self.prompt_budget():]
+            return self.tokenizer.encode_ordinary(prompt)[-self.prompt_budget():]
 
         turns = list(self.turns)
+        system = self.effective_system().strip()
         while True:
-            text = (self.system.strip() + "\n\n") if self.system.strip() else ""
-            for user, assistant in turns:
-                text += f"User: {user}\nAssistant: {assistant}\n"
-            text += f"User: {user_text}\nAssistant:"
-            ids = self.tokenizer.encode(text)
+            if self.mode == "conversation":
+                messages = [{"role": "system", "content": system}] if system else []
+                for user, assistant in turns:
+                    messages += [{"role": "user", "content": user},
+                                 {"role": "assistant", "content": assistant}]
+                messages.append({"role": "user", "content": user_text})
+                ids, _ = encode_conversations([messages], self.tokenizer,
+                                              add_generation_prompt=True)[0]
+            else:
+                text = (system + "\n\n") if system else ""
+                for user, assistant in turns:
+                    text += f"User: {user}\nAssistant: {assistant}\n"
+                text += f"User: {user_text}\nAssistant:"
+                ids = self.tokenizer.encode_ordinary(text)
             if len(ids) <= self.prompt_budget() or not turns:
                 if len(turns) < len(self.turns):
                     dropped = len(self.turns) - len(turns)
@@ -153,6 +175,12 @@ class ChatSession:
 
     def prompt_budget(self):
         return max(1, self.context_length - self.max_new_tokens)
+
+    def effective_system(self):
+        """The system prompt in use: the one set, else the mode's default."""
+        if self.system is not None:
+            return self.system
+        return DEFAULT_SYSTEM if self.mode == "chat" else ""
 
     # ── generation ──
 
@@ -263,7 +291,7 @@ class ChatSession:
                 self.system = arg
                 self.note("System prompt set.")
             else:
-                self.note(f"System prompt: {self.system or '(none)'}\n"
+                self.note(f"System prompt: {self.effective_system() or '(none)'}\n"
                           "     /system <text> sets it, /system none removes it")
         elif name == "history":
             self.print_history()
@@ -322,6 +350,9 @@ class ChatSession:
         if self.mode == "instruct":
             print(st(" Instruction-tuned model: each message is answered on its own, "
                      "without the\n earlier turns.", "gray"))
+        elif self.mode == "conversation":
+            print(st(" Chat-tuned model: it sees the whole conversation (as far as it "
+                     "fits into\n its context). /clear starts a new one.", "gray"))
         else:
             print(st(" Tips: this is a small base model, so expect it to ramble. "
                      "Try /mode complete\n to let it continue your text instead of chatting.", "gray"))
@@ -333,7 +364,8 @@ class ChatSession:
             ("/help", "show this help"),
             ("/clear", "start a new conversation"),
             ("/retry", "sample the last answer again"),
-            ("/mode chat|instruct|complete", "transcript, Alpaca instruction, or text continuation"),
+            ("/mode <mode>", "chat (base model), conversation (chat-tuned), "
+                             "instruct (instruction-tuned), complete (continue text)"),
             ("/temp <t>", "sampling temperature (0 = greedy)"),
             ("/topk <k>|off", "sample only from the k most likely tokens"),
             ("/max <n>", "max new tokens per answer"),
@@ -353,7 +385,7 @@ class ChatSession:
                            ("top_k", self.top_k if self.top_k is not None else "off"),
                            ("max_new_tokens", self.max_new_tokens),
                            ("turns", len(self.turns)),
-                           ("system", self.system or "(none)")]:
+                           ("system", self.effective_system() or "(none)")]:
             print("  " + st(f"{key:<16}", "cyan") + str(value))
 
     def print_history(self):
@@ -464,8 +496,11 @@ def parse_args(argv=None):
     p.add_argument("--checkpoint-dir", default=None,
                    help="folder with checkpoint_v*.pth files; overrides --run-name")
     p.add_argument("--mode", choices=MODES, default=None,
-                   help="default: instruct for fine-tuned checkpoints, else chat")
-    p.add_argument("--system", default=DEFAULT_SYSTEM, help="system prompt in chat mode")
+                   help="default: from the checkpoint, conversation or instruct for "
+                        "fine-tuned models, else chat")
+    p.add_argument("--system", default=None,
+                   help="system prompt in chat and conversation mode; default: "
+                        f"none in conversation mode, in chat mode {DEFAULT_SYSTEM!r}")
     p.add_argument("--temperature", type=float, default=0.8, help="0 = greedy")
     p.add_argument("--top-k", type=int, default=50)
     p.add_argument("--max-new-tokens", type=int, default=200)
@@ -490,7 +525,7 @@ def main(argv=None):
     model.to(get_device()).eval()
     del state_dict
     if args.mode is None:
-        args.mode = "instruct" if meta.get("prompt_format") == "alpaca" else "chat"
+        args.mode = MODE_FOR_FORMAT.get(meta.get("prompt_format", ""), "chat")
 
     args.max_new_tokens = min(args.max_new_tokens, model_config["context_length"] - 1)
     _setup_readline()

@@ -16,11 +16,14 @@
 #   uv sync                                            # Python + packages
 #   uv run wandb login                                 # API key -> ~/.netrc
 #   uv run python -m supreme_robot.download_data <workspace>/data
+#   (select datasets: --pretrain wikitext tinystories fineweb-edu|all,
+#    --finetune small alpaca alpaca-original ultrachat smoltalk|all)
 #
 # Submit: everything after the script name goes to the training program
 # (list all options: uv run python -m supreme_robot --help).
 # Resources are set with sbatch options, not by editing this file:
 #   DATA_DIR=<workspace>/data sbatch slurmScript.sh --lr 3e-4 --run-name hpo-lr3e-4
+#   DATA_DIR=<workspace>/data sbatch slurmScript.sh --dataset tinystories --run-name stories
 #   DATA_DIR=<workspace>/data sbatch --time=24:00:00 --gres=gpu:8 \
 #       slurmScript.sh --model gpt2-medium --micro-batch-size 16 --run-name medium
 # Multi-node: --nodes plus --gres per node, on a partition with that many nodes:
