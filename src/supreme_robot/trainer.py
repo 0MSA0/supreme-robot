@@ -1,6 +1,10 @@
+import datetime
 import math
+import os
+import subprocess
 import time
 from contextlib import nullcontext
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -8,7 +12,7 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel
 import wandb
 
-from .checkpoints import save_checkpoint
+from .checkpoints import save_checkpoint, save_run_config
 from .device import get_device
 
 
@@ -206,6 +210,23 @@ def train_model(
     else:
         run = wandb.init(project=wandb_project_name, config=config, mode="disabled")
 
+    if is_main:
+        # The full configuration as readable JSON next to the checkpoints
+        path = save_run_config(checkpoint_dir, {
+            **config,
+            "num_epochs": num_epochs,
+            "log_interval": log_interval,
+            "use_amp": use_amp,
+            "compile_model": compile_model,
+            "wandb_project": wandb_project_name,
+            "wandb_run_id": run.id,
+            "git_commit": _git_commit(),
+            "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+            "resumed_from_version": (resume_checkpoint or {}).get("version"),
+        })
+        print(f"Saved run configuration {path}")
+
     if start_epoch >= num_epochs and is_main:
         print(f"All {num_epochs} epochs already trained; nothing to do.")
 
@@ -397,3 +418,18 @@ def train_model(
         dist.barrier()
         dist.destroy_process_group()
     return not stopped
+
+
+def _git_commit():
+    """Commit of the code that trains, with "-dirty" if there are uncommitted
+    changes; None outside a git checkout."""
+    repo = Path(__file__).resolve().parents[2]
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                                text=True, timeout=10, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                               cwd=repo, capture_output=True, text=True, timeout=10,
+                               check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return commit + ("-dirty" if dirty else "")

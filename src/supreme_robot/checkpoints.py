@@ -1,3 +1,4 @@
+import json
 import re
 from pathlib import Path
 
@@ -61,6 +62,39 @@ def check_resume_matches(checkpoint, model_config, args, verbose=True):
     if changed and verbose:
         print("Warning: settings differ from the checkpoint (old -> new): "
               + ", ".join(changed))
+
+
+def save_run_config(checkpoint_dir, config):
+    """Write the run's settings to <checkpoint_dir>/config.json, readable
+    without loading a checkpoint. Each job writes it at its start, so after a
+    resume it shows that job's settings; the earlier file is kept as
+    config_<started_at>.json if the settings changed."""
+    checkpoint_dir = Path(checkpoint_dir)
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    path = checkpoint_dir / "config.json"
+
+    if path.is_file():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            old = None
+        if old is not None and _settings(old) != _settings(config):
+            stamp = str(old.get("started_at", "old")).replace(":", "-")
+            path.replace(checkpoint_dir / f"config_{stamp}.json")
+
+    tmp_path = path.with_name(path.name + ".tmp")
+    tmp_path.write_text(json.dumps(config, indent=2, sort_keys=True, default=str),
+                        encoding="utf-8")
+    tmp_path.replace(path)
+    return path
+
+
+# Entries that change with every job even when the settings stay the same
+_JOB_KEYS = {"started_at", "slurm_job_id", "resumed_from_version", "run_name"}
+
+
+def _settings(config):
+    return {k: v for k, v in config.items() if k not in _JOB_KEYS}
 
 
 def save_checkpoint(checkpoint_dir, version, state, partial=False):

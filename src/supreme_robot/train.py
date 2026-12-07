@@ -101,6 +101,7 @@ def main(argv=None):
         "total_steps": total_steps,
         "effective_warmup_steps": warmup_steps,
         "n_params": n_params,
+        "model_config": model_config,
     }
     stop_at = job_stop_time(args.stop_margin)
     if stop_at is not None:
