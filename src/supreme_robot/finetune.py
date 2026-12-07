@@ -24,7 +24,6 @@ import torch
 
 from .checkpoints import check_resume_matches, find_latest_checkpoint, load_latest_checkpoint
 from .config import CHECKPOINT_ROOT, WEIGHTS_PATH, default_run_name
-from .device import get_device
 from .generate import load_weights_file, stream_tokens
 from .gpt_model import SupremeGPTModel
 from .instruct_data import (
@@ -167,13 +166,13 @@ def main(argv=None):
            if dropped else "")
         + (f"; {truncated} cut to {max_length} tokens" if truncated else ""))
 
-    common = dict(rank=rank, world_size=world_size, seed=args.seed,
-                  mask_prompt=args.mask_prompt)
+    common = dict(rank=rank, world_size=world_size, seed=args.seed)
     train_loader = create_instruct_dataloader(
         train_set, args.micro_batch_size, shuffle=True, drop_last=True,
-        num_workers=args.num_workers, **common)
+        num_workers=args.num_workers, mask_prompt=args.mask_prompt, **common)
     val_loader = create_instruct_dataloader(
-        val_set, args.micro_batch_size, shuffle=False, drop_last=False, **common)
+        val_set, args.micro_batch_size, shuffle=False, drop_last=False,
+        mask_prompt=args.mask_prompt, **common)
 
     # 3. Batch size and LR schedule
     grad_accum_steps = max(1, round(args.batch_size / (args.micro_batch_size * world_size)))

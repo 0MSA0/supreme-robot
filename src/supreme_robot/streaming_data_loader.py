@@ -143,14 +143,14 @@ class StreamingSupremeDataset(IterableDataset):
             tokens.append(self.eos_id)
             token_buffer.extend(tokens)
 
-            # Sobald der Buffer genug Tokens hat, Chunks ausgeben
+            # Emit chunks as soon as the buffer holds enough tokens
             while len(token_buffer) >= self.max_length + 1:
                 input_chunk = token_buffer[:self.max_length]
                 target_chunk = token_buffer[1:self.max_length + 1]
 
                 yield torch.tensor(input_chunk), torch.tensor(target_chunk)
 
-                # Buffer um 'stride' weiterrücken
+                # Advance the buffer by 'stride' tokens
                 token_buffer = token_buffer[self.stride:]
 
 
