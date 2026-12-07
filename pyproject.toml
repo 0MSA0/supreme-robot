@@ -22,7 +22,7 @@ explicit = true
 torch = { index = "pytorch-cu128" }
 
 [project.scripts]
-supreme-robot = "supreme_robot_torch:main"
+supreme-robot = "supreme_robot:main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]

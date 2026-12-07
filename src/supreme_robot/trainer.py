@@ -8,6 +8,7 @@ from torch.nn.parallel import DistributedDataParallel
 import wandb
 
 from .checkpoints import save_checkpoint
+from .device import get_device
 
 
 def param_groups_for_weight_decay(model, weight_decay):
@@ -103,24 +104,13 @@ def train_model(
     local_rank=0,
     max_grad_norm=1.0,    # gradient clipping; None disables it
     log_interval=10,      # log (and sync loss/accuracy) every N optimizer steps
+    extra_checkpoint_state=None,  # dict stored in every checkpoint (e.g. model config)
 ):
     distributed = world_size > 1 and dist.is_available() and dist.is_initialized()
     is_main = not distributed or rank == 0
 
-    # Get device (each rank trains on its own GPU when distributed)
-    if distributed and torch.cuda.is_available():
-        device = torch.device(f"cuda:{local_rank}")
-    elif torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        # Use PyTorch 2.9 or newer for stable mps results
-        major, minor = map(int, torch.__version__.split(".")[:2])
-        if (major, minor) >= (2, 9):
-            device = torch.device("mps")
-        else:
-            device = torch.device("cpu")
-    else:
-        device = torch.device("cpu")
+    # Each rank trains on its own GPU when distributed
+    device = get_device(local_rank)
 
     if distributed:
         print(f"[rank {rank}/{world_size}] Using {device} device.")
@@ -309,6 +299,7 @@ def train_model(
 
             if is_main:
                 path = save_checkpoint(checkpoint_dir, next_version, {
+                    **(extra_checkpoint_state or {}),
                     "version": next_version,
                     "epoch": epoch,
                     "global_step": global_step,

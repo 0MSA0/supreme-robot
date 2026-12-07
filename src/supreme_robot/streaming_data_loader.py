@@ -1,6 +1,31 @@
+import os
+from pathlib import Path
+
 import torch
+from datasets import load_dataset
 from datasets.distributed import split_dataset_by_node
 from torch.utils.data import IterableDataset, DataLoader
+
+# HF dataset and config used for training
+DATASET_REPO = "Salesforce/wikitext"
+DATASET_CONFIG = "wikitext-103-raw-v1"
+
+
+def load_text_stream(split):
+    """Streaming HF dataset for a split. If DATA_DIR is set, read the parquet
+    files downloaded there by `python -m supreme_robot.download_data`
+    (works without internet, e.g. on compute nodes); else stream from the Hub."""
+    data_dir = os.environ.get("DATA_DIR")
+    if not data_dir:
+        return load_dataset(DATASET_REPO, name=DATASET_CONFIG, split=split, streaming=True)
+
+    files = Path(data_dir) / DATASET_CONFIG / f"{split}-*.parquet"
+    if not list(files.parent.glob(files.name)):
+        raise FileNotFoundError(
+            f"No files match {files}. Run "
+            f"`python -m supreme_robot.download_data {data_dir}` first."
+        )
+    return load_dataset("parquet", data_files=str(files), split="train", streaming=True)
 
 
 class StreamingSupremeDataset(IterableDataset):

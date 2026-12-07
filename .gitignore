@@ -3,7 +3,9 @@
 wandb/*
 weights/*
 checkpoints/*
+logs/*
+!logs/.gitkeep
+data/*
+__pycache__/
 src/supreme_robot/weights/*
-src/supreme_robot/__pycache__/*
-src/supreme_robot_torch/weights/*
-src/supreme_robot_torch/__pycache__/*
+src/old/supreme_robot/weights/*

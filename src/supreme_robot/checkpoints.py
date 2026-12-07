@@ -33,6 +33,27 @@ def load_latest_checkpoint(checkpoint_dir):
     return torch.load(path, map_location="cpu")
 
 
+def check_resume_matches(checkpoint, model_config, args, verbose=True):
+    """The model must match the checkpoint exactly. Changed training settings
+    only get a warning: optimizer and LR schedule come from the checkpoint,
+    so for example a new --lr has no effect when resuming."""
+    saved_model = checkpoint.get("model_config")
+    if saved_model is not None and saved_model != model_config:
+        raise SystemExit(
+            f"error: run '{args.run_name}' was trained with model config "
+            f"{saved_model}, but this run uses {model_config}. "
+            "Use a new --run-name, or the same --model/--drop-rate."
+        )
+
+    # Raising --epochs is the normal way to train on, so it gets no warning
+    saved_args = checkpoint.get("args") or {}
+    changed = [f"{k}: {saved_args[k]} -> {v}" for k, v in vars(args).items()
+               if k in saved_args and saved_args[k] != v and k != "epochs"]
+    if changed and verbose:
+        print("Warning: settings differ from the checkpoint (old -> new): "
+              + ", ".join(changed))
+
+
 def save_checkpoint(checkpoint_dir, version, state):
     path = checkpoint_path(checkpoint_dir, version)
     path.parent.mkdir(parents=True, exist_ok=True)
