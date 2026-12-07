@@ -63,17 +63,37 @@ def generate(model, idx, max_new_tokens, context_size, top_k=None):
 
     for _ in range(max_new_tokens):
         logits = model(idx[:, -context_size:])[:, -1, :]
-
-        if top_k is None:
-            idx_next = logits.argmax(dim=-1, keepdim=True)
-        else:
-            min_val = torch.topk(logits, top_k, dim=-1).values[:, [-1]]
-            logits = logits.masked_fill(logits < min_val, float("-inf"))
-            idx_next = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1)
-
+        idx_next = sample_next_token(logits, top_k, temperature=0.0 if top_k is None else 1.0)
         idx = torch.cat((idx, idx_next), dim=1)
 
     return idx
+
+
+@torch.no_grad()
+def stream_tokens(model, idx, max_new_tokens, context_size, top_k=None, temperature=1.0):
+    """Like generate, but yields each new token id as soon as it is sampled.
+    temperature <= 0 means greedy."""
+    idx = idx.to(next(model.parameters()).device)
+
+    for _ in range(max_new_tokens):
+        logits = model(idx[:, -context_size:])[:, -1, :]
+        idx_next = sample_next_token(logits, top_k, temperature)
+        idx = torch.cat((idx, idx_next), dim=1)
+        yield idx_next.item()
+
+
+def sample_next_token(logits, top_k=None, temperature=1.0):
+    """Next token per row of logits (batch, vocab): the most likely one if
+    temperature <= 0, else sampled from the top_k most likely ones (all if
+    top_k is None) after dividing the logits by temperature."""
+    if temperature <= 0:
+        return logits.argmax(dim=-1, keepdim=True)
+
+    logits = logits / temperature
+    if top_k is not None:
+        min_val = torch.topk(logits, top_k, dim=-1).values[:, [-1]]
+        logits = logits.masked_fill(logits < min_val, float("-inf"))
+    return torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1)
 
 
 def normalize_state_dict(state_dict):
