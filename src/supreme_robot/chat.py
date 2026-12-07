@@ -23,7 +23,6 @@ import sys
 import threading
 import time
 
-import tiktoken
 import torch
 
 from .checkpoints import find_latest_checkpoint
@@ -31,6 +30,7 @@ from .config import CHECKPOINT_ROOT, WEIGHTS_PATH, default_run_name
 from .device import get_device
 from .generate import load_weights, stream_tokens
 from .gpt_model import SupremeGPTModel
+from .streaming_data_loader import get_tokenizer
 
 DEFAULT_SYSTEM = ("The following is a conversation between a curious user and "
                   "a helpful, friendly AI assistant.")
@@ -471,7 +471,7 @@ def main(argv=None):
 
     args.max_new_tokens = min(args.max_new_tokens, model_config["context_length"] - 1)
     _setup_readline()
-    session = ChatSession(model, model_config, tiktoken.get_encoding("gpt2"), args, style, source)
+    session = ChatSession(model, model_config, get_tokenizer(), args, style, source)
     session.run()
 
 

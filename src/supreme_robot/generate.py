@@ -2,19 +2,19 @@
 
 import textwrap
 
-import tiktoken
 import torch
 
 from .checkpoints import find_latest_checkpoint
 from .config import CHECKPOINT_ROOT, MODEL_CONFIGS, WEIGHTS_PATH, default_run_name
 from .device import get_device
 from .gpt_model import SupremeGPTModel
+from .streaming_data_loader import get_tokenizer
 
 
 def test_text(start_context, checkpoint_dir=None):
     """Continue start_context with an untrained model and with the trained
     one (newest checkpoint of the run, else the pretrained GPT-2 weights)."""
-    tokenizer = tiktoken.get_encoding("gpt2")
+    tokenizer = get_tokenizer()
     device = get_device()
     print(f"Using {device} device.")
 

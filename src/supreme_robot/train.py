@@ -2,9 +2,9 @@
 for multi-GPU training. All options: --help."""
 
 import os
+import time
 
 import datasets
-import tiktoken
 import torch
 
 from .checkpoints import check_resume_matches, load_latest_checkpoint
@@ -12,7 +12,11 @@ from .config import CHECKPOINT_ROOT, model_config_for, parse_args
 from .device import get_device
 from .generate import test_text
 from .gpt_model import SupremeGPTModel
-from .streaming_data_loader import create_streaming_dataloader, load_text_stream
+from .streaming_data_loader import (
+    create_streaming_dataloader,
+    get_tokenizer,
+    load_text_stream,
+)
 from .trainer import (
     count_steps_per_epoch,
     param_groups_for_weight_decay,
@@ -44,7 +48,7 @@ def main(argv=None):
         check_resume_matches(resume_checkpoint, model_config, args, verbose=rank == 0)
 
     # 3. Data
-    tokenizer = tiktoken.get_encoding("gpt2")
+    tokenizer = get_tokenizer()
     assert tokenizer.n_vocab == model_config["vocab_size"]
 
     def make_loader(split, num_workers):
@@ -97,7 +101,12 @@ def main(argv=None):
         "effective_warmup_steps": warmup_steps,
         "n_params": n_params,
     }
-    train_model(
+    stop_at = job_stop_time(args.stop_margin)
+    if stop_at is not None:
+        log(f"Job ends at {time.ctime(stop_at + args.stop_margin)}: will save and "
+            f"stop {args.stop_margin} s before.")
+
+    finished = train_model(
         model,
         optimizer,
         lr_scheduler,
@@ -118,11 +127,26 @@ def main(argv=None):
         max_grad_norm=args.max_grad_norm,
         # Lets a resume and test_text rebuild exactly this model
         extra_checkpoint_state={"model_config": model_config, "args": vars(args)},
+        checkpoint_every=args.checkpoint_every or None,
+        stop_at=stop_at,
     )
     del resume_checkpoint  # free the CPU copy before test_text
 
-    if rank == 0:
+    if not finished:
+        # A new job gets a new SLURM job ID, so the run name must be given
+        log(f"Not finished. To continue, submit again with the same run name: "
+            f"sbatch slurmScript.sh --run-name {args.run_name} [same options]")
+    elif rank == 0:
         test_text("Hello I am", checkpoint_dir)
+
+
+def job_stop_time(margin):
+    """Unix time at which to save and stop: margin seconds before the job's
+    end (env JOB_END_TIME), or None if the end is unknown."""
+    end = os.environ.get("JOB_END_TIME", "").strip()
+    if not end.isdigit():
+        return None
+    return int(end) - margin
 
 
 def setup_distributed():

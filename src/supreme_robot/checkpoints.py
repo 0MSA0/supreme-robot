@@ -3,26 +3,35 @@ from pathlib import Path
 
 import torch
 
-# Checkpoints are named checkpoint_v0.pth, checkpoint_v1.pth, ... (one per epoch)
-_CHECKPOINT_NAME = re.compile(r"^checkpoint_v(\d+)\.pth$")
+# Checkpoints are named checkpoint_v0.pth, checkpoint_v1.pth, ... The version
+# grows with every save. End-of-epoch checkpoints are all kept; mid-epoch ones
+# end in "_partial" and only the newest is kept (see save_checkpoint).
+_CHECKPOINT_NAME = re.compile(r"^checkpoint_v(\d+)(_partial)?\.pth$")
 
 
-def checkpoint_path(checkpoint_dir, version):
-    return Path(checkpoint_dir) / f"checkpoint_v{version}.pth"
+def checkpoint_path(checkpoint_dir, version, partial=False):
+    suffix = "_partial" if partial else ""
+    return Path(checkpoint_dir) / f"checkpoint_v{version}{suffix}.pth"
+
+
+def _list_checkpoints(checkpoint_dir):
+    """(version, is_partial, path) of every checkpoint in the folder."""
+    checkpoint_dir = Path(checkpoint_dir)
+    if not checkpoint_dir.is_dir():
+        return []
+    found = []
+    for path in checkpoint_dir.iterdir():
+        match = _CHECKPOINT_NAME.match(path.name)
+        if match:
+            found.append((int(match.group(1)), match.group(2) is not None, path))
+    return found
 
 
 def find_latest_checkpoint(checkpoint_dir):
-    """Path of the checkpoint with the highest version number, or None."""
-    checkpoint_dir = Path(checkpoint_dir)
-    if not checkpoint_dir.is_dir():
-        return None
-
-    latest_version, latest_path = -1, None
-    for path in checkpoint_dir.iterdir():
-        match = _CHECKPOINT_NAME.match(path.name)
-        if match and int(match.group(1)) > latest_version:
-            latest_version, latest_path = int(match.group(1)), path
-    return latest_path
+    """Path of the checkpoint with the highest version number (mid-epoch or
+    not), or None."""
+    found = _list_checkpoints(checkpoint_dir)
+    return max(found)[2] if found else None
 
 
 def load_latest_checkpoint(checkpoint_dir):
@@ -54,8 +63,12 @@ def check_resume_matches(checkpoint, model_config, args, verbose=True):
               + ", ".join(changed))
 
 
-def save_checkpoint(checkpoint_dir, version, state):
-    path = checkpoint_path(checkpoint_dir, version)
+def save_checkpoint(checkpoint_dir, version, state, partial=False):
+    """Save state as checkpoint `version`. partial=True marks a mid-epoch
+    checkpoint. After saving, older mid-epoch checkpoints are deleted: the
+    new one (or the end of the epoch) supersedes them, and each one is as
+    large as the model plus optimizer state."""
+    path = checkpoint_path(checkpoint_dir, version, partial)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     # Write to a temp file first, then rename: if the job is killed while
@@ -63,4 +76,8 @@ def save_checkpoint(checkpoint_dir, version, state):
     tmp_path = path.with_name(path.name + ".tmp")
     torch.save(state, tmp_path)
     tmp_path.replace(path)
+
+    for old_version, old_partial, old_path in _list_checkpoints(checkpoint_dir):
+        if old_partial and old_version < version:
+            old_path.unlink(missing_ok=True)
     return path

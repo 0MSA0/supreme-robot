@@ -1,4 +1,5 @@
 import math
+import time
 from contextlib import nullcontext
 
 import torch
@@ -83,6 +84,15 @@ def evaluate(model, loader, device, amp_enabled, distributed):
     return totals[0].item() / n_tokens, totals[1].item() / n_tokens
 
 
+def _any_rank(flag, device, distributed):
+    """True on every rank if flag is True on at least one rank."""
+    if not distributed:
+        return flag
+    t = torch.tensor(int(flag), device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    return bool(t.item())
+
+
 def train_model(
     model,
     optimizer,
@@ -105,7 +115,11 @@ def train_model(
     max_grad_norm=1.0,    # gradient clipping; None disables it
     log_interval=10,      # log (and sync loss/accuracy) every N optimizer steps
     extra_checkpoint_state=None,  # dict stored in every checkpoint (e.g. model config)
+    checkpoint_every=None,  # also save mid-epoch every N optimizer steps
+    stop_at=None,         # Unix time: save and stop at the first step after it
 ):
+    """Returns True if all epochs are done, False if training stopped at
+    stop_at (the newest checkpoint then continues it)."""
     distributed = world_size > 1 and dist.is_available() and dist.is_initialized()
     is_main = not distributed or rank == 0
 
@@ -122,19 +136,31 @@ def train_model(
     # Resume: load states after model.to(device), so the optimizer state
     # lands on the same device as the parameters.
     start_epoch, global_step, next_version, wandb_run_id = 0, 0, 0, None
+    resume_steps_in_epoch = 0  # optimizer steps of start_epoch already done
     if resume_checkpoint is not None:
         model.load_state_dict(resume_checkpoint["model_state_dict"])
         optimizer.load_state_dict(resume_checkpoint["optimizer_state_dict"])
         scheduler.load_state_dict(resume_checkpoint["scheduler_state_dict"])
-        start_epoch = resume_checkpoint["epoch"] + 1
         global_step = resume_checkpoint["global_step"]
         next_version = resume_checkpoint["version"] + 1
         wandb_run_id = resume_checkpoint.get("wandb_run_id")
+        # Checkpoints from before mid-epoch saving were all end-of-epoch
+        if resume_checkpoint.get("epoch_complete", True):
+            start_epoch = resume_checkpoint["epoch"] + 1
+            where = f"epoch {resume_checkpoint['epoch']} done"
+        else:
+            start_epoch = resume_checkpoint["epoch"]
+            resume_steps_in_epoch = resume_checkpoint["steps_in_epoch"]
+            where = f"epoch {start_epoch}, {resume_steps_in_epoch} steps into it"
         if is_main:
-            print(
-                f"Resumed from checkpoint v{resume_checkpoint['version']} "
-                f"(epoch {resume_checkpoint['epoch']} done, step {global_step})."
-            )
+            print(f"Resumed from checkpoint v{resume_checkpoint['version']} "
+                  f"({where}, step {global_step}).")
+            saved_world_size = resume_checkpoint.get("world_size", world_size)
+            if resume_steps_in_epoch and saved_world_size != world_size:
+                print(f"Warning: the checkpoint was saved with {saved_world_size} "
+                      f"GPUs, this run has {world_size}. Each GPU reads another "
+                      "part of the data now, so skipping the data already trained "
+                      "on is only approximate for the rest of this epoch.")
 
     amp_enabled = use_amp and device.type == "cuda"
     if device.type == "cuda":
@@ -170,6 +196,30 @@ def train_model(
     if start_epoch >= num_epochs and is_main:
         print(f"All {num_epochs} epochs already trained; nothing to do.")
 
+    def save(epoch, steps_in_epoch, epoch_complete):
+        """Rank 0 writes the checkpoint; the others wait for it."""
+        nonlocal next_version
+        if is_main:
+            path = save_checkpoint(checkpoint_dir, next_version, {
+                **(extra_checkpoint_state or {}),
+                "version": next_version,
+                "epoch": epoch,
+                "epoch_complete": epoch_complete,
+                "steps_in_epoch": steps_in_epoch,
+                "world_size": world_size,
+                "global_step": global_step,
+                "steps_per_epoch": steps_per_epoch,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
+                "wandb_run_id": run.id,
+            }, partial=not epoch_complete)
+            print(f"Saved checkpoint {path}")
+        next_version += 1
+        if distributed:
+            dist.barrier()
+
+    stopped = False  # True once stop_at has passed
     with run:
         for epoch in range(start_epoch, num_epochs):
             if hasattr(train_loader.dataset, "set_epoch"):
@@ -179,6 +229,18 @@ def train_model(
             optimizer.zero_grad(set_to_none=True)
             batches = iter(train_loader)
             micro_step = 0
+
+            # Resuming mid-epoch: the shuffle order depends only on seed and
+            # epoch, so reading past the micro-batches already trained on
+            # (tokenizing them, no GPU work) continues where the run stopped.
+            steps_in_epoch = resume_steps_in_epoch if epoch == start_epoch else 0
+            if steps_in_epoch:
+                if is_main:
+                    print(f"Skipping the {steps_in_epoch} optimizer steps of epoch "
+                          f"{epoch} already trained...")
+                for _ in range(steps_in_epoch * grad_accum_steps):
+                    if next(batches, None) is None:
+                        break
             # Loss/accuracy summed over the micro-batches of a logged step
             stats = torch.zeros(2, device=device)
 
@@ -278,6 +340,23 @@ def train_model(
                     stats.zero_()
 
                 global_step += 1
+                steps_in_epoch += 1
+
+                # The clocks of the nodes may differ a little: stop when the
+                # first rank sees the time is up, so all stop on the same step.
+                time_up = stop_at is not None and _any_rank(
+                    time.time() >= stop_at, device, distributed
+                )
+                if time_up or (checkpoint_every and global_step % checkpoint_every == 0):
+                    save(epoch, steps_in_epoch, epoch_complete=False)
+                if time_up:
+                    if is_main:
+                        print(f"Time limit near: stopped at step {global_step}.")
+                    stopped = True
+                    break
+
+            if stopped:
+                break  # no validation or end-of-epoch checkpoint
 
             # Micro-batches left over at the end of the epoch (fewer than
             # grad_accum_steps) are dropped.
@@ -297,25 +376,10 @@ def train_model(
                     "epoch": epoch,
                 }, step=global_step)
 
-            if is_main:
-                path = save_checkpoint(checkpoint_dir, next_version, {
-                    **(extra_checkpoint_state or {}),
-                    "version": next_version,
-                    "epoch": epoch,
-                    "global_step": global_step,
-                    "steps_per_epoch": steps_per_epoch,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "scheduler_state_dict": scheduler.state_dict(),
-                    "wandb_run_id": run.id,
-                })
-                print(f"Saved checkpoint {path}")
-            next_version += 1
-
             # Nobody starts the next epoch before the checkpoint is written
-            if distributed:
-                dist.barrier()
+            save(epoch, steps_in_epoch, epoch_complete=True)
 
     if distributed:
         dist.barrier()
         dist.destroy_process_group()
+    return not stopped

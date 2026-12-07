@@ -45,6 +45,14 @@ def parse_args(argv=None):
                      help="checkpoint folder name under CHECKPOINT_ROOT; use the same "
                           "name again to resume a run; defaults to the SLURM job ID")
     run.add_argument("--wandb-project", default="supreme-robot-torch")
+    run.add_argument("--checkpoint-every", type=int, default=0,
+                     help="also save a mid-epoch checkpoint every N optimizer steps "
+                          "(0: only at the end of each epoch and before the time "
+                          "limit); only the newest mid-epoch checkpoint is kept")
+    run.add_argument("--stop-margin", type=int, default=600,
+                     help="seconds before the job's end time (env JOB_END_TIME, "
+                          "Unix time, set by slurmScript.sh) to save a checkpoint "
+                          "and stop; must cover one optimizer step plus the save")
 
     model = p.add_argument_group("model")
     model.add_argument("--model", choices=MODEL_CONFIGS, default="gpt2-small")

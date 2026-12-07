@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 
+import tiktoken
 import torch
 from datasets import load_dataset
 from datasets.distributed import split_dataset_by_node
@@ -9,6 +10,21 @@ from torch.utils.data import IterableDataset, DataLoader
 # HF dataset and config used for training
 DATASET_REPO = "Salesforce/wikitext"
 DATASET_CONFIG = "wikitext-103-raw-v1"
+
+# Subfolder of DATA_DIR for the tokenizer files
+TOKENIZER_SUBDIR = "tiktoken"
+
+
+def get_tokenizer():
+    """The GPT-2 tokenizer. tiktoken downloads its files on first use and by
+    default caches them in /tmp, which compute nodes don't share with the
+    login node. If DATA_DIR is set, keep them in DATA_DIR/tiktoken instead,
+    filled by `python -m supreme_robot.download_data`, so no internet is
+    needed. An explicit TIKTOKEN_CACHE_DIR wins."""
+    data_dir = os.environ.get("DATA_DIR")
+    if data_dir and "TIKTOKEN_CACHE_DIR" not in os.environ:
+        os.environ["TIKTOKEN_CACHE_DIR"] = str(Path(data_dir) / TOKENIZER_SUBDIR)
+    return tiktoken.get_encoding("gpt2")
 
 
 def load_text_stream(split):
