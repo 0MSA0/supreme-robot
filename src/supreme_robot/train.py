@@ -135,9 +135,8 @@ def main(argv=None):
     del resume_checkpoint  # free the CPU copy before test_text
 
     if not finished:
-        # A new job gets a new SLURM job ID, so the run name must be given
-        log(f"Not finished. To continue, submit again with the same run name: "
-            f"sbatch slurmScript.sh --run-name {args.run_name} [same options]")
+        if rank == 0:
+            report_unfinished(args.run_name, log)
     elif rank == 0:
         test_text("Hello I am", checkpoint_dir)
 
@@ -149,6 +148,30 @@ def job_stop_time(margin):
     if not end.isdigit():
         return None
     return int(end) - margin
+
+
+def mark_unfinished():
+    """Tell slurmScript.sh that training stopped for the time limit and the
+    job should be requeued: create the file named by env UNFINISHED_MARKER.
+    A crash never gets here, so it is never requeued. Returns whether the
+    job script will requeue the job (marker set, AUTO_REQUEUE not 0)."""
+    marker = os.environ.get("UNFINISHED_MARKER", "").strip()
+    if not marker or os.environ.get("AUTO_REQUEUE", "1").strip() == "0":
+        return False
+    open(marker, "w").close()
+    return True
+
+
+def report_unfinished(run_name, log):
+    """Rank 0: after a stop for the time limit, request the requeue and say
+    how the run continues."""
+    if mark_unfinished():
+        log("Not finished: the job script requeues this job, which continues "
+            "the run when it starts again.")
+    else:
+        # A new job gets a new SLURM job ID, so the run name must be given
+        log(f"Not finished. To continue, submit the same command again, with "
+            f"--run-name {run_name}.")
 
 
 def setup_distributed():

@@ -10,6 +10,9 @@
 # it is part of the repo (logs/.gitkeep). Submit from the repo root.
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
+# Requeued jobs keep their job ID: append instead of overwriting the logs
+#SBATCH --open-mode=append
+#SBATCH --requeue
 
 # One-time setup on the LOGIN node (compute nodes may have no internet):
 #   curl -LsSf https://astral.sh/uv/install.sh | sh   # if uv is missing
@@ -35,8 +38,12 @@
 #       --base medium --dataset alpaca --run-name sft-medium
 # Same --run-name again resumes that run (default: the job ID, i.e. a new run).
 # Shortly before --time runs out (--stop-margin, default 10 min) training saves
-# a checkpoint and stops; submit again with the same --run-name to continue.
+# a checkpoint and stops. The job then requeues itself (same job ID, options
+# and run name) and continues from that checkpoint when it starts again. A
+# crash is not requeued. Slurm limits how often a job is requeued (DACHS:
+# MaxBatchRequeue = 5); past that, submit again with the same --run-name.
 # Environment variables (passed on to the job):
+#   AUTO_REQUEUE      0 = don't requeue, stop after the time limit (default 1)
 #   DATA_DIR          local dataset and tokenizer (filled by download_data);
 #                     required when the node has no internet
 #   CHECKPOINT_ROOT   where run folders go (default: <repo>/checkpoints); must
@@ -85,7 +92,13 @@ RDZV_HOST=$(scontrol show hostnames "${SLURM_JOB_NODELIST:-$(hostname)}" 2>/dev/
 RDZV_HOST=${RDZV_HOST:-$(hostname)}
 RDZV_PORT=$((20000 + ${SLURM_JOB_ID:-0} % 20000))
 
-echo "Job ${SLURM_JOB_ID:-?}: ${NNODES} node(s) x ${GPUS} GPU(s), rendezvous ${RDZV_HOST}:${RDZV_PORT}, args: $*"
+echo "Job ${SLURM_JOB_ID:-?} (start $((${SLURM_RESTART_COUNT:-0} + 1))): ${NNODES} node(s) x ${GPUS} GPU(s), rendezvous ${RDZV_HOST}:${RDZV_PORT}, args: $*"
+
+# Training creates this file when it stopped for the time limit (not when it
+# finished or crashed, nor with AUTO_REQUEUE=0). In the submit dir, which every
+# node sees: rank 0 may run on any node, this script only on the first.
+export UNFINISHED_MARKER="$PWD/logs/.unfinished-${SLURM_JOB_ID:-local}"
+rm -f "$UNFINISHED_MARKER"
 
 # srun starts one task per node (all its GPUs and CPUs); torchrun in it spawns
 # one DDP rank per GPU. --kill-on-bad-exit: if one node fails, end the job
@@ -102,3 +115,16 @@ srun --nodes="$NNODES" --ntasks-per-node=1 --cpus-per-task="${SLURM_CPUS_PER_TAS
         --rdzv_backend=c10d \
         --rdzv_endpoint="${RDZV_HOST}:${RDZV_PORT}" \
         --module "${ENTRY:-supreme_robot}" "$@"
+
+# Reached only if training exited cleanly (set -e ends the script on a crash).
+if [ -f "$UNFINISHED_MARKER" ]; then
+    rm -f "$UNFINISHED_MARKER"
+    if [ -z "${SLURM_JOB_ID:-}" ]; then
+        echo "Not finished; not a Slurm job, so nothing to requeue."
+    elif scontrol requeue "$SLURM_JOB_ID"; then
+        echo "Not finished: job $SLURM_JOB_ID requeued, it continues when it starts again."
+    else
+        echo "error: requeue failed (limit reached?). Submit again with the same --run-name." >&2
+        exit 1
+    fi
+fi

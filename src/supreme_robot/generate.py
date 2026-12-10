@@ -11,37 +11,88 @@ from .gpt_model import SupremeGPTModel
 from .streaming_data_loader import get_tokenizer
 
 
+TEST_TOP_K = 50
+TEST_TOKENS_UNTRAINED = 6
+TEST_TOKENS_TRAINED = 50
+
+
 def test_text(start_context, checkpoint_dir=None):
-    """Continue start_context with an untrained model and with the trained
-    one (newest checkpoint of the run, else the pretrained GPT-2 weights)."""
+    """Quick check after training: continue start_context with an untrained
+    model (random weights, for comparison) and with the trained one (newest
+    checkpoint of the run, else the pretrained GPT-2 weights), and print both
+    with a header that says which weights were used."""
     tokenizer = get_tokenizer()
     device = get_device()
-    print(f"Using {device} device.")
 
-    state_dict, model_config = load_weights(checkpoint_dir or CHECKPOINT_ROOT / default_run_name())
-    idx = torch.tensor(tokenizer.encode(start_context), device=device).unsqueeze(0)
+    checkpoint_dir = checkpoint_dir or CHECKPOINT_ROOT / default_run_name()
+    checkpoint = find_latest_checkpoint(checkpoint_dir)
+    state_dict, model_config, meta = load_weights_file(checkpoint or WEIGHTS_PATH)
+    if checkpoint is not None:
+        weights = f"{checkpoint} ({describe_checkpoint(meta)})"
+    else:
+        weights = (f"{WEIGHTS_PATH} (no checkpoint in {checkpoint_dir}, "
+                   "so the pretrained GPT-2 small weights, NOT this run's model)")
+
+    prompt_ids = tokenizer.encode(start_context)
+    idx = torch.tensor(prompt_ids, device=device).unsqueeze(0)
+    context_size = model_config["context_length"]
+
+    rule = "=" * 80
+    print(f"\n{rule}")
+    print("TEXT SAMPLE: quick check of what the model learned")
+    print(f"  Prompt:   {start_context!r}")
+    print(f"  Weights:  {weights}")
+    print(f"  Device:   {device}")
+    print(f"  Sampling: random from the {TEST_TOP_K} most likely tokens, "
+          "so every run gives a different text")
+    print(rule)
 
     untrained_model = SupremeGPTModel(model_config).to(device).eval()
-    out = generate(untrained_model, idx, max_new_tokens=6,
-                   context_size=model_config["context_length"], top_k=50)
-    print("Input:  ", start_context)
-    print("Output: ", tokenizer.decode(out.squeeze(0).tolist()))
+    out = generate(untrained_model, idx, max_new_tokens=TEST_TOKENS_UNTRAINED,
+                   context_size=context_size, top_k=TEST_TOP_K)
     del untrained_model
+    print(f"\n[1/2] UNTRAINED model (random weights, for comparison), "
+          f"{TEST_TOKENS_UNTRAINED} new tokens. Expected: gibberish.")
+    _print_sample(start_context, tokenizer.decode(out[0, len(prompt_ids):].tolist()))
 
     trained_model = SupremeGPTModel(model_config).to(device).eval()
     trained_model.load_state_dict(state_dict, strict=True)
-    out = generate(trained_model, idx, max_new_tokens=50,
-                   context_size=model_config["context_length"], top_k=50)
-    print("Input: ", start_context, "\n")
-    print("Output:\n" + "\n".join(textwrap.wrap(tokenizer.decode(out.squeeze(0).tolist()), width=80)))
+    out = generate(trained_model, idx, max_new_tokens=TEST_TOKENS_TRAINED,
+                   context_size=context_size, top_k=TEST_TOP_K)
+    del trained_model
+    print(f"\n[2/2] TRAINED model, {TEST_TOKENS_TRAINED} new tokens. "
+          "Expected: readable text that fits the prompt.")
+    _print_sample(start_context, tokenizer.decode(out[0, len(prompt_ids):].tolist()))
+    print(f"\n{rule}\nEND OF TEXT SAMPLE\n{rule}\n")
 
 
-def load_weights(checkpoint_dir):
-    """(state_dict, model_config) from the newest checkpoint in checkpoint_dir,
-    else from the pretrained GPT-2 small weights."""
-    state_dict, model_config, _ = load_weights_file(
-        find_latest_checkpoint(checkpoint_dir) or WEIGHTS_PATH)
-    return state_dict, model_config
+def describe_checkpoint(meta):
+    """E.g. 'version 3, 2 epochs done, step 35400' from a checkpoint's meta
+    entries. Counts finished epochs, because the training log numbers the
+    epochs from 0."""
+    parts = [f"version {meta.get('version', '?')}"]
+    if "epoch" in meta:
+        if meta.get("epoch_complete", True):
+            done = meta["epoch"] + 1
+            parts.append(f"{done} epoch{'s' if done != 1 else ''} done")
+        else:
+            done = meta["epoch"]
+            parts.append(f"{done} epoch{'s' if done != 1 else ''} done "
+                         f"+ {meta.get('steps_in_epoch', '?')} steps of the next")
+    if "global_step" in meta:
+        parts.append(f"step {meta['global_step']}")
+    return ", ".join(parts)
+
+
+def _print_sample(prompt, continuation):
+    """The prompt, then the generated continuation marked with >>> <<<, wrapped
+    to 80 columns; line breaks the model wrote are kept."""
+    print(f"  Prompt:       {prompt!r}")
+    print("  Continuation (generated, between >>> and <<<):")
+    lines = f">>>{continuation}<<<".splitlines() or [""]
+    for line in lines:
+        for wrapped in textwrap.wrap(line, width=76) or [""]:
+            print("    " + wrapped)
 
 
 def load_weights_file(path):

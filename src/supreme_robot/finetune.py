@@ -24,7 +24,7 @@ import torch
 
 from .checkpoints import check_resume_matches, find_latest_checkpoint, load_latest_checkpoint
 from .config import CHECKPOINT_ROOT, WEIGHTS_PATH, default_run_name
-from .generate import load_weights_file, stream_tokens
+from .generate import load_weights_file, stream_tokens, test_text
 from .gpt_model import SupremeGPTModel
 from .instruct_data import (
     END_OF_TEXT,
@@ -38,7 +38,7 @@ from .instruct_data import (
     split_data,
 )
 from .streaming_data_loader import get_tokenizer
-from .train import job_stop_time, setup_distributed
+from .train import job_stop_time, report_unfinished, setup_distributed
 from .trainer import param_groups_for_weight_decay, train_model, warmup_cosine_schedule
 
 
@@ -193,6 +193,9 @@ def main(argv=None):
 
     # 4. Train
     stop_at = job_stop_time(args.stop_margin)
+    if stop_at is not None:
+        log(f"Job ends at {time.ctime(stop_at + args.stop_margin)}: will save and "
+            f"stop {args.stop_margin} s before.")
     finished = train_model(
         model,
         optimizer,
@@ -229,18 +232,22 @@ def main(argv=None):
     del resume_checkpoint
 
     if not finished:
-        log("Not finished. To continue, submit again with the same run name: "
-            f"--run-name {args.run_name} [same options]")
-    elif rank == 0 and args.eval_responses > 0:
-        # 5. Evaluate: answers to instructions the model has not seen
-        path = checkpoint_dir / "test_responses.json"
-        results = generate_responses(model, tokenizer, test_data[:args.eval_responses],
-                                     model_config["context_length"], prompt_format)
-        path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
-        for entry in results[:3]:
-            print("\n" + "─" * 60 + "\n" + entry["prompt"]
-                  + f"\n[expected]\n{entry['output']}\n[model]\n{entry['model_response']}")
-        print(f"\nSaved {len(results)} test responses to {path}")
+        if rank == 0:
+            report_unfinished(args.run_name, log)
+    elif rank == 0:
+        if args.eval_responses > 0:
+            # 5. Evaluate: answers to instructions the model has not seen
+            path = checkpoint_dir / "test_responses.json"
+            results = generate_responses(model, tokenizer, test_data[:args.eval_responses],
+                                         model_config["context_length"], prompt_format)
+            path.write_text(json.dumps(results, indent=2, ensure_ascii=False),
+                            encoding="utf-8")
+            for entry in results[:3]:
+                print("\n" + "─" * 60 + "\n" + entry["prompt"]
+                      + f"\n[expected]\n{entry['output']}\n[model]\n{entry['model_response']}")
+            print(f"\nSaved {len(results)} test responses to {path}")
+        # 6. The same free-text sample as after pre-training
+        test_text("Hello I am", checkpoint_dir)
 
 
 def _quiet_load(path):

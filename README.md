@@ -85,7 +85,7 @@ Options **before** `slurmScript.sh` go to Slurm (GPUs, nodes, time, partition, s
 
 - starts one DDP process per GPU on each node (`srun` + `torchrun`),
 - switches to offline mode by itself if the node has no internet. `DATA_DIR` is then required, and wandb logs offline (upload later with `uv run wandb sync wandb/offline-run-*`),
-- saves a checkpoint shortly before the time limit and stops (see [Resuming a run](#resuming-a-run)).
+- saves a checkpoint shortly before the time limit, stops and requeues the job, which continues the run when it starts again (see [Resuming a run](#resuming-a-run)).
 
 #### 1. Selecting the dataset
 
@@ -185,7 +185,7 @@ On bwUniCluster every node has 4 GPUs, so `--gres=gpu:4` is the script's default
 
 ```bash
 # Test of the setup: GPT-2 small on WikiText-103, 1 node, 4 GPUs, 1 hour
-DATA_DIR=<workspace>/data sbatch slurmScript.sh --run-name small
+DATA_DIR=<workspace>/data AUTO_REQUEUE=0 sbatch slurmScript.sh --run-name small
 
 # GPT-2 small on TinyStories
 DATA_DIR=<workspace>/data sbatch --time=08:00:00 slurmScript.sh \
@@ -205,7 +205,7 @@ DATA_DIR=<workspace>/data sbatch --partition=gpu1 --nodes=4 --gres=gpu:1 --mem=2
     slurmScript.sh --model gpt2-small --dataset tinystories --micro-batch-size 16 --run-name multi
 
 # bwUniCluster: 30-minute test of the GPT-2 medium settings on the dev partition
-DATA_DIR=<workspace>/data sbatch --partition=dev_gpu_h100 --time=00:30:00 --cpus-per-task=96 \
+DATA_DIR=<workspace>/data AUTO_REQUEUE=0 sbatch --partition=dev_gpu_h100 --time=00:30:00 --cpus-per-task=96 \
     slurmScript.sh --model gpt2-medium --dataset fineweb-edu --steps-per-epoch 17700 \
     --epochs 2 --lr 3e-4 --warmup-steps 700 --drop-rate 0.0 --micro-batch-size 16 \
     --num-workers 4 --run-name medium-test
@@ -220,13 +220,14 @@ DATA_DIR=<workspace>/data sbatch --partition=gpu_h100 --nodes=2 --gres=gpu:4 --c
 CHECKPOINT_ROOT=<workspace>/checkpoints DATA_DIR=<workspace>/data sbatch slurmScript.sh ...
 ```
 
-Before a long run, submit a short test job (e.g. `--time=00:30:00`) with the same options. It shows whether the micro-batch fits into GPU memory, and the step rate in wandb tells you how long an epoch takes: time per epoch ≈ steps per epoch / steps per second.
+Before a long run, submit a short test job (e.g. `--time=00:30:00`) with the same options and `AUTO_REQUEUE=0`, so it does not requeue itself at the time limit. It shows whether the micro-batch fits into GPU memory, and the step rate in wandb tells you how long an epoch takes: time per epoch ≈ steps per epoch / steps per second.
 
 #### Monitoring a job
 
 - `squeue -u $USER` shows your jobs, `tail -f logs/gpt2-train-<job id>.out` the output.
+- After the time limit, a requeued job is `PENDING` again under the same job ID, and its next start appends to the same log (`Job <id> (start 2): …`).
 - In Weights & Biases: `train/loss`, `train/learning_rate` and `train/grad_norm` every 10 steps, `val/loss` and `val/perplexity` after each epoch.
-- After the last epoch the model continues the text "Hello I am" in the log, as a quick check.
+- After the last epoch of pre-training or fine-tuning (not after a stop for the time limit) the log shows a `TEXT SAMPLE` block (after fine-tuning, below the test answers) as a quick check: the header names the checkpoint used, then an untrained model (random weights, for comparison) and the trained model continue the prompt "Hello I am". The generated text stands between `>>>` and `<<<`. Sampling is random, so the text differs every time.
 
 ### Instruction fine-tuning
 
@@ -329,7 +330,13 @@ A checkpoint contains the model weights, the optimizer and learning-rate state, 
 
 #### Resuming a run
 
-By default the run name is the Slurm job ID, so every job starts a new run. To continue a run, for example after the time limit, **submit again with the same `--run-name` and the same options**:
+**Automatically after the time limit:** when training stops shortly before the time limit, the job script requeues the job (`scontrol requeue`). It keeps its job ID, resources, options and run name, and continues from the newest checkpoint when it starts again. This works without `--run-name` too, because the default run name is the job ID. All starts append to the same log file.
+
+- Only a stop for the time limit is requeued, never a crash.
+- Slurm limits how often a job can be requeued (DACHS: `MaxBatchRequeue = 5`). Past that, the log says `error: requeue failed`; continue by hand as below.
+- `AUTO_REQUEUE=0` before `sbatch` turns it off, for example for a short test job. `scancel <jobid>` ends the job for good, also while it waits to start again.
+
+**By hand:** by default the run name is the Slurm job ID, so every job starts a new run. To continue a run, for example after a crash, **submit again with the same `--run-name` and the same options**:
 
 ```bash
 DATA_DIR=<workspace>/data sbatch --time=48:00:00 --gres=gpu:8 --cpus-per-task=64 \
@@ -339,7 +346,7 @@ DATA_DIR=<workspace>/data sbatch --time=48:00:00 --gres=gpu:8 --cpus-per-task=64
 ```
 
 - The newest checkpoint in `CHECKPOINT_ROOT/medium` is loaded, and training continues where it stopped, mid-epoch as well.
-- When the time is almost up, the log prints the exact command to continue.
+- If a stop for the time limit is not requeued (`AUTO_REQUEUE=0`), the log says how to continue.
 - The model (`--model`, `--drop-rate`) must stay the same, otherwise the program stops with an error. Other changed options only cause a warning. Optimizer and learning-rate state come from the checkpoint, so for example a new `--lr` has no effect.
 - Use the same number of GPUs. Otherwise skipping the data already trained on is only approximate for the rest of the epoch.
 
@@ -473,6 +480,8 @@ Fine-tuning works the same with `supreme_robot.finetune` instead of `supreme_rob
 | `CHECKPOINT_ROOT` | Where the run folders go (default `<repo>/checkpoints`). Must be visible to all nodes |
 | `ENTRY` | Python module the job script starts (default `supreme_robot`; `supreme_robot.finetune` for fine-tuning) |
 | `JOB_END_TIME` | End of the job as Unix time. Set by the job script, training saves and stops `--stop-margin` seconds before it |
+| `AUTO_REQUEUE` | `0` = don't requeue the job after the time limit (default `1`) |
+| `UNFINISHED_MARKER` | Set by the job script: file training creates when it stopped for the time limit (unless `AUTO_REQUEUE=0`), so the script requeues the job |
 | `NO_COLOR` | Chat without colors |
 
 ---
@@ -556,7 +565,7 @@ Optionen **vor** `slurmScript.sh` gehen an Slurm (GPUs, Knoten, Zeit, Partition,
 
 - startet pro Knoten einen DDP-Prozess je GPU (`srun` + `torchrun`),
 - wechselt selbstständig in den Offline-Modus, wenn der Knoten kein Internet hat. Dann ist `DATA_DIR` Pflicht, und wandb loggt offline (später hochladen mit `uv run wandb sync wandb/offline-run-*`),
-- speichert kurz vor dem Zeitlimit einen Checkpoint und beendet sich (siehe [Run fortsetzen](#run-fortsetzen)).
+- speichert kurz vor dem Zeitlimit einen Checkpoint, beendet sich und stellt den Job wieder in die Warteschlange; beim nächsten Start setzt er den Run fort (siehe [Run fortsetzen](#run-fortsetzen)).
 
 #### 1. Datensatz wählen
 
@@ -656,7 +665,7 @@ Auf dem bwUniCluster hat jeder Knoten 4 GPUs, `--gres=gpu:4` ist also schon der 
 
 ```bash
 # Test des Setups: GPT-2 small auf WikiText-103, 1 Knoten, 4 GPUs, 1 Stunde
-DATA_DIR=<workspace>/data sbatch slurmScript.sh --run-name small
+DATA_DIR=<workspace>/data AUTO_REQUEUE=0 sbatch slurmScript.sh --run-name small
 
 # GPT-2 small auf TinyStories
 DATA_DIR=<workspace>/data sbatch --time=08:00:00 slurmScript.sh \
@@ -676,7 +685,7 @@ DATA_DIR=<workspace>/data sbatch --partition=gpu1 --nodes=4 --gres=gpu:1 --mem=2
     slurmScript.sh --model gpt2-small --dataset tinystories --micro-batch-size 16 --run-name multi
 
 # bwUniCluster: 30-Minuten-Test der GPT-2-medium-Einstellungen auf der Dev-Partition
-DATA_DIR=<workspace>/data sbatch --partition=dev_gpu_h100 --time=00:30:00 --cpus-per-task=96 \
+DATA_DIR=<workspace>/data AUTO_REQUEUE=0 sbatch --partition=dev_gpu_h100 --time=00:30:00 --cpus-per-task=96 \
     slurmScript.sh --model gpt2-medium --dataset fineweb-edu --steps-per-epoch 17700 \
     --epochs 2 --lr 3e-4 --warmup-steps 700 --drop-rate 0.0 --micro-batch-size 16 \
     --num-workers 4 --run-name medium-test
@@ -691,13 +700,14 @@ DATA_DIR=<workspace>/data sbatch --partition=gpu_h100 --nodes=2 --gres=gpu:4 --c
 CHECKPOINT_ROOT=<workspace>/checkpoints DATA_DIR=<workspace>/data sbatch slurmScript.sh ...
 ```
 
-Vor einem langen Run einen kurzen Testjob (z. B. `--time=00:30:00`) mit denselben Optionen abschicken. Er zeigt, ob der Micro-Batch in den GPU-Speicher passt, und an der Schrittrate in wandb lässt sich ablesen, wie lange eine Epoche dauert: Zeit pro Epoche ≈ Schritte pro Epoche / Schritte pro Sekunde.
+Vor einem langen Run einen kurzen Testjob (z. B. `--time=00:30:00`) mit denselben Optionen und `AUTO_REQUEUE=0` abschicken, damit er sich am Zeitlimit nicht selbst neu einreiht. Er zeigt, ob der Micro-Batch in den GPU-Speicher passt, und an der Schrittrate in wandb lässt sich ablesen, wie lange eine Epoche dauert: Zeit pro Epoche ≈ Schritte pro Epoche / Schritte pro Sekunde.
 
 #### Job beobachten
 
 - `squeue -u $USER` zeigt die eigenen Jobs, `tail -f logs/gpt2-train-<job id>.out` die Ausgabe.
+- Nach dem Zeitlimit steht ein neu eingereihter Job unter derselben Job-ID wieder auf `PENDING`, und sein nächster Start schreibt weiter in dasselbe Log (`Job <id> (start 2): …`).
 - In Weights & Biases: `train/loss`, `train/learning_rate` und `train/grad_norm` alle 10 Schritte, `val/loss` und `val/perplexity` nach jeder Epoche.
-- Nach der letzten Epoche setzt das Modell im Log den Text „Hello I am“ fort, als schneller Check.
+- Nach der letzten Epoche von Pre-Training oder Fine-Tuning (nicht nach einem Stopp wegen des Zeitlimits) zeigt das Log einen Block `TEXT SAMPLE` (nach dem Fine-Tuning unter den Testantworten) als schnellen Check: Der Kopf nennt den verwendeten Checkpoint, dann setzen ein untrainiertes Modell (Zufallsgewichte, zum Vergleich) und das trainierte Modell den Prompt „Hello I am“ fort. Der erzeugte Text steht zwischen `>>>` und `<<<`. Das Sampling ist zufällig, der Text ist also jedes Mal anders.
 
 <a id="instruction-fine-tuning-1"></a>
 
@@ -802,7 +812,13 @@ Ein Checkpoint enthält die Modellgewichte, den Zustand von Optimizer und Lernra
 
 #### Run fortsetzen
 
-Standardmäßig ist der Run-Name die Slurm-Job-ID, jeder Job startet also einen neuen Run. Um einen Run fortzusetzen, etwa nach dem Zeitlimit, **erneut mit demselben `--run-name` und denselben Optionen abschicken**:
+**Automatisch nach dem Zeitlimit:** Stoppt das Training kurz vor dem Zeitlimit, stellt das Jobskript den Job wieder in die Warteschlange (`scontrol requeue`). Er behält Job-ID, Ressourcen, Optionen und Run-Namen und setzt beim nächsten Start am neuesten Checkpoint fort. Das klappt auch ohne `--run-name`, denn der Standard-Run-Name ist die Job-ID. Alle Starts schreiben hintereinander in dieselbe Log-Datei.
+
+- Neu eingereiht wird nur ein Stopp wegen des Zeitlimits, nie ein Absturz.
+- Slurm begrenzt, wie oft ein Job neu eingereiht werden kann (DACHS: `MaxBatchRequeue = 5`). Danach steht im Log `error: requeue failed`; dann wie unten von Hand fortsetzen.
+- `AUTO_REQUEUE=0` vor `sbatch` schaltet es ab, etwa für einen kurzen Testjob. `scancel <jobid>` beendet den Job endgültig, auch während er auf den nächsten Start wartet.
+
+**Von Hand:** Standardmäßig ist der Run-Name die Slurm-Job-ID, jeder Job startet also einen neuen Run. Um einen Run fortzusetzen, etwa nach einem Absturz, **erneut mit demselben `--run-name` und denselben Optionen abschicken**:
 
 ```bash
 DATA_DIR=<workspace>/data sbatch --time=48:00:00 --gres=gpu:8 --cpus-per-task=64 \
@@ -812,7 +828,7 @@ DATA_DIR=<workspace>/data sbatch --time=48:00:00 --gres=gpu:8 --cpus-per-task=64
 ```
 
 - Geladen wird der neueste Checkpoint in `CHECKPOINT_ROOT/medium`, und das Training geht dort weiter, wo es aufgehört hat, auch mitten in einer Epoche.
-- Läuft die Zeit ab, steht der genaue Befehl zum Fortsetzen im Log.
+- Wird ein Stopp wegen des Zeitlimits nicht neu eingereiht (`AUTO_REQUEUE=0`), steht im Log, wie es weitergeht.
 - Das Modell (`--model`, `--drop-rate`) muss gleich bleiben, sonst bricht das Programm mit einem Fehler ab. Andere geänderte Optionen erzeugen nur eine Warnung. Optimizer- und Lernraten-Zustand kommen aus dem Checkpoint, ein neues `--lr` wirkt also zum Beispiel nicht.
 - Dieselbe Anzahl GPUs verwenden. Sonst ist das Überspringen der bereits trainierten Daten für den Rest der Epoche nur ungefähr.
 
@@ -946,6 +962,8 @@ Fine-Tuning funktioniert genauso mit `supreme_robot.finetune` statt `supreme_rob
 | `CHECKPOINT_ROOT` | Ablageort der Run-Ordner (Standard `<repo>/checkpoints`). Muss für alle Knoten sichtbar sein |
 | `ENTRY` | Python-Modul, das das Jobskript startet (Standard `supreme_robot`; `supreme_robot.finetune` für Fine-Tuning) |
 | `JOB_END_TIME` | Jobende als Unix-Zeit. Setzt das Jobskript, das Training speichert und stoppt `--stop-margin` Sekunden davor |
+| `AUTO_REQUEUE` | `0` = Job nach dem Zeitlimit nicht neu einreihen (Standard `1`) |
+| `UNFINISHED_MARKER` | Setzt das Jobskript: Datei, die das Training anlegt, wenn es wegen des Zeitlimits gestoppt hat (außer bei `AUTO_REQUEUE=0`), damit das Skript den Job neu einreiht |
 | `NO_COLOR` | Chat ohne Farben |
 
 ---
