@@ -328,7 +328,17 @@ class ChatSession:
         st = self.style
         cfg = self.model_config
         params = sum(p.numel() for p in self.model.parameters())
-        width = min(shutil.get_terminal_size((80, 20)).columns - 2, 70)
+        model_desc = (
+            f"model:   {params / 1e6:.0f}M params · {cfg['n_layers']} layers · "
+            f"{cfg['context_length']} ctx"
+        )
+        if cfg.get("pos_encoding") == "rope_nope":
+            ge = cfg.get("global_every", 4)
+            sw = cfg.get("sliding_window")
+            ratio = f"{ge - 1}:1" if ge > 1 else "global"
+            win = f", window {sw}" if sw else ""
+            model_desc += f" · RoPE/NoPE {ratio}{win}"
+        width = min(shutil.get_terminal_size((80, 20)).columns - 2, max(70, len(model_desc) + 2))
         lines = [
             (st("✻ ", "orange") + st("Welcome to Supreme Robot chat!", "bold"),
              len("✻ Welcome to Supreme Robot chat!")),
@@ -336,8 +346,7 @@ class ChatSession:
             *[(st(t, "gray"), len(t)) for t in (
                 "/help for help, /exit to quit",
                 "",
-                f"model:   {params / 1e6:.0f}M params · {cfg['n_layers']} layers · "
-                f"{cfg['context_length']} ctx",
+                model_desc,
                 f"weights: {_shorten(str(self.source), width - 13)}",
                 f"device:  {next(self.model.parameters()).device}",
             )],

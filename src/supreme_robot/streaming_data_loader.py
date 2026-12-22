@@ -1,5 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
 import os
 from pathlib import Path
+import shutil
+import urllib.request
+from urllib.parse import urlparse
 
 import tiktoken
 import torch
@@ -7,12 +12,16 @@ from datasets import load_dataset
 from datasets.distributed import split_dataset_by_node
 from torch.utils.data import IterableDataset, DataLoader
 
-# Pre-training datasets, selected with --dataset. Each one is a set of
-# parquet files with a "text" column in a HF dataset repo:
+# Pre-training datasets, selected with --dataset. Each entry describes files
+# with a "text" column in a HF dataset repo:
 #   repo        HF dataset repo
-#   train       file pattern of the training split (relative to the repo)
+#   format      "parquet" (default) or "jsonl" (one JSON object with "text" per line)
+#   train       file pattern of the training split (relative to the repo or
+#               local folder)
 #   validation  file pattern of the validation split; if missing, the last
 #               training file is held out as validation split instead
+#   url_list    optional manifest file inside the HF repo listing remote file
+#               URLs (one per line), used when data shards live outside the Hub
 #   val_docs    use only this many documents of the validation split, so the
 #               evaluation after each epoch stays short
 PRETRAIN_DATASETS = {
@@ -33,6 +42,15 @@ PRETRAIN_DATASETS = {
     "fineweb-edu": {
         "repo": "HuggingFaceFW/fineweb-edu",
         "train": "sample/10BT/*.parquet",
+        "val_docs": 10_000,
+    },
+    # ~10B-token sample of Dolma v1.6 (web, Wikipedia, books, code, papers),
+    # ~16.4 GB compressed (.json.gz shards listed in urls/v1_6-sample.txt)
+    "dolma": {
+        "repo": "allenai/dolma",
+        "url_list": "urls/v1_6-sample.txt",
+        "format": "jsonl",
+        "train": "*.json.gz",
         "val_docs": 10_000,
     },
 }
@@ -56,13 +74,61 @@ def get_tokenizer():
     return tiktoken.get_encoding("gpt2")
 
 
-def download_pretrain_dataset(name, data_dir):
-    """Download the parquet files of a pre-training dataset to
-    DATA_DIR/pretrain/<name> and return that folder."""
-    from huggingface_hub import snapshot_download
+def _url_list_entries(spec):
+    """Fetch a URL manifest file from a HF dataset repo and return its sorted
+    file URLs."""
+    from huggingface_hub import hf_hub_download
 
+    manifest = Path(hf_hub_download(
+        repo_id=spec["repo"],
+        filename=spec["url_list"],
+        repo_type="dataset",
+    ))
+    urls = [
+        line.strip()
+        for line in manifest.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    return sorted(urls)
+
+
+def _download_url(url, dest):
+    """Download url to dest atomically via a .part file; skip if dest exists."""
+    if dest.exists():
+        return False
+    part = dest.with_name(dest.name + ".part")
+    try:
+        with urllib.request.urlopen(url) as response, open(part, "wb") as out:
+            shutil.copyfileobj(response, out)
+        part.replace(dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def download_pretrain_dataset(name, data_dir):
+    """Download the data files of a pre-training dataset to
+    DATA_DIR/pretrain/<name> and return that folder."""
     spec = PRETRAIN_DATASETS[name]
     target = Path(data_dir) / PRETRAIN_SUBDIR / name
+
+    if "url_list" in spec:
+        urls = _url_list_entries(spec)
+        target.mkdir(parents=True, exist_ok=True)
+        jobs = [(url, target / Path(urlparse(url).path).name) for url in urls]
+        if len({dest.name for _, dest in jobs}) != len(jobs):
+            raise ValueError(f"{name}: duplicate filenames in {spec['url_list']}")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {pool.submit(_download_url, url, dest): dest for url, dest in jobs}
+            for done, fut in enumerate(as_completed(futures), 1):
+                downloaded = fut.result()
+                status = "downloaded" if downloaded else "exists"
+                print(f"  [{done}/{len(jobs)}] {futures[fut].name} ({status})")
+        return target
+
+    from huggingface_hub import snapshot_download
+
     snapshot_download(
         repo_id=spec["repo"],
         repo_type="dataset",
@@ -73,9 +139,9 @@ def download_pretrain_dataset(name, data_dir):
 
 
 def pretrain_files(name, split):
-    """Sorted parquet files of a split. If DATA_DIR is set, the local copies
+    """Sorted data files of a split. If DATA_DIR is set, the local copies
     downloaded by `python -m supreme_robot.download_data` (works without
-    internet, e.g. on compute nodes); else hf:// paths on the Hub."""
+    internet, e.g. on compute nodes); else remote paths (hf:// or https://)."""
     spec = PRETRAIN_DATASETS[name]
     held_out = "validation" not in spec  # last training file is the validation split
     pattern = spec["train"] if held_out else spec[split]
@@ -92,6 +158,8 @@ def pretrain_files(name, split):
                 f"No files match {roots[0] / pattern}. Run `python -m "
                 f"supreme_robot.download_data {data_dir} --pretrain {name}` first."
             )
+    elif "url_list" in spec:
+        files = _url_list_entries(spec)
     else:
         from huggingface_hub import HfFileSystem
         files = sorted("hf://" + p for p in
@@ -104,15 +172,28 @@ def pretrain_files(name, split):
     return files
 
 
+def _extract_jsonl_text(batch):
+    """Extract only the 'text' field from raw JSONL lines (module-level so
+    DataLoader workers can pickle it). Reading via the 'text' loader avoids
+    PyArrow schema mismatches across shards with differing metadata fields."""
+    return {"text": [json.loads(line)["text"] for line in batch["text"] if line.strip()]}
+
+
 def load_text_stream(split, name=DEFAULT_PRETRAIN_DATASET):
     """Streaming HF dataset ("text" column) for a split of a pre-training
     dataset from PRETRAIN_DATASETS."""
     if name not in PRETRAIN_DATASETS:
         raise ValueError(f"unknown dataset {name!r}, choose one of {sorted(PRETRAIN_DATASETS)}")
-    stream = load_dataset("parquet", data_files=pretrain_files(name, split),
-                          split="train", streaming=True)
-    stream = stream.select_columns(["text"])
-    val_docs = PRETRAIN_DATASETS[name].get("val_docs")
+    spec = PRETRAIN_DATASETS[name]
+    fmt = spec.get("format", "parquet")
+    files = pretrain_files(name, split)
+    if fmt == "jsonl":
+        stream = load_dataset("text", data_files=files, split="train", streaming=True)
+        stream = stream.map(_extract_jsonl_text, batched=True)
+    else:
+        stream = load_dataset(fmt, data_files=files, split="train", streaming=True)
+        stream = stream.select_columns(["text"])
+    val_docs = spec.get("val_docs")
     if split == "validation" and val_docs:
         stream = stream.take(val_docs)
     return stream

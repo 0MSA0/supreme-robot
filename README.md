@@ -25,7 +25,7 @@ A GPT-style large language model built from scratch in PyTorch, for educational 
 
 | Command | What it does |
 | --- | --- |
-| `python -m supreme_robot` (`supreme-robot`) | Pre-trains a GPT model on WikiText-103, TinyStories or FineWeb-Edu |
+| `python -m supreme_robot` (`supreme-robot`) | Pre-trains a GPT/Ergo model on WikiText-103, TinyStories, FineWeb-Edu or Dolma |
 | `python -m supreme_robot.finetune` (`supreme-robot-finetune`) | Fine-tunes a pre-trained model on instructions (Alpaca format) or conversations (chat format) |
 | `python -m supreme_robot.chat` (`supreme-robot-chat`) | Interactive chat with a trained model in the terminal |
 | `python -m supreme_robot.download_data <dir>` | Downloads the selected datasets and the tokenizer for offline use |
@@ -96,24 +96,29 @@ Choose the pre-training dataset with `--dataset`:
 | `wikitext` (default) | [Salesforce/wikitext](https://huggingface.co/datasets/Salesforce/wikitext) (`wikitext-103-raw-v1`) | ~100M tokens, ~300 MB | Its own validation split | Tests of the setup. Too small for more than GPT-2 small |
 | `tinystories` | [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) | ~0.5B tokens, ~1 GB | Its own validation split | Fast experiments: simple short stories, small models quickly write coherent text |
 | `fineweb-edu` | [HuggingFaceFW/fineweb-edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`sample-10BT`) | ~10B tokens, ~28 GB | The last of the 14 files is held out. 10,000 documents from it are used | Real pre-training, from GPT-2 medium upwards |
+| `dolma` | [allenai/dolma](https://huggingface.co/datasets/allenai/dolma) (`v1_6-sample`) | ~10B tokens, ~16.4 GB | The last `.json.gz` shard is held out. 10,000 documents from it are used | Real pre-training on a diverse mix (web, Wikipedia, books, code, papers) |
 
-- With `DATA_DIR` set, the local copy is read. It must have been downloaded with `download_data --pretrain <name>`. Without `DATA_DIR`, the dataset is streamed from the Hugging Face Hub.
+- With `DATA_DIR` set, the local copy is read. It must have been downloaded with `download_data --pretrain <name>`. Without `DATA_DIR`, the dataset is streamed from the Hugging Face Hub (or `olmo-data.org` for Dolma).
 - Rule of thumb for the amount of data: about 20 training tokens per model parameter (GPT-2 medium: ~7B tokens), more is better.
-- **FineWeb-Edu**: before training, the program counts the optimizer steps of one epoch by tokenizing the whole dataset once, which takes hours for 10B tokens. Skip it with `--steps-per-epoch 17700` (≈ 9.3B training tokens / 524,288 tokens per step, with the default `--total-batch-tokens`). The value only shapes the learning-rate schedule: the epoch still ends when the data runs out.
-- To add another dataset (parquet files with a `text` column), add an entry to `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py).
+- **FineWeb-Edu / Dolma**: before training, the program counts the optimizer steps of one epoch by tokenizing the whole dataset once, which takes hours for 10B tokens. Skip it with `--steps-per-epoch 17700` for FineWeb-Edu (or ~19000 for Dolma; ≈ training tokens / 524,288 with the default `--total-batch-tokens`). The value only shapes the learning-rate schedule: the epoch still ends when the data runs out.
+- To add another dataset (Parquet or JSONL files with a `text` column), add an entry to `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py).
 
 #### 2. Selecting the model configuration
 
-Choose the model size with `--model`:
+Choose the model size and attention architecture with `--model`:
 
-| `--model` | Parameters | `emb_dim` | `n_layers` | `n_heads` |
-| --- | --- | --- | --- | --- |
-| `gpt2-small` (default) | ~124M | 768 | 12 | 12 |
-| `gpt2-medium` | ~355M | 1024 | 24 | 16 |
-| `gpt2-large` | ~774M | 1280 | 36 | 20 |
-| `gpt2-xl` | ~1.5B | 1600 | 48 | 25 |
+| `--model` | Parameters | `emb_dim` | `n_layers` | `n_heads` | `context_length` | Attention / position |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gpt2-small` (default) | ~163M | 768 | 12 | 12 | 1024 | Learned `pos_emb`, full causal |
+| `gpt2-medium` | ~406M | 1024 | 24 | 16 | 1024 | Learned `pos_emb`, full causal |
+| `gpt2-large` | ~838M | 1280 | 36 | 20 | 1024 | Learned `pos_emb`, full causal |
+| `gpt2-xl` | ~1.6B | 1600 | 48 | 25 | 1024 | Learned `pos_emb`, full causal |
+| `ergo-small` | ~162M | 768 | 12 | 12 | 2048 | 3:1 SWA-512 RoPE / global NoPE, QK-RMSNorm |
+| `ergo-medium` | ~405M | 1024 | 24 | 16 | 2048 | 3:1 SWA-512 RoPE / global NoPE, QK-RMSNorm |
+| `ergo-large` | ~837M | 1280 | 36 | 20 | 2048 | 3:1 SWA-512 RoPE / global NoPE, QK-RMSNorm |
+| `ergo-xl` | ~1.6B | 1600 | 48 | 25 | 2048 | 3:1 SWA-512 RoPE / global NoPE, QK-RMSNorm |
 
-All presets use the GPT-2 tokenizer (vocabulary 50257) and a context length of 1024. `--drop-rate` overrides the dropout (default 0.1). For pre-training on a lot of data (1–2 epochs of FineWeb-Edu), `--drop-rate 0.0` is better: dropout then only slows learning. To add a new size, add an entry to `MODEL_CONFIGS` in [src/supreme_robot/config.py](src/supreme_robot/config.py).
+All presets use the GPT-2 tokenizer (vocabulary 50257). The `ergo-*` presets use Amazon Ergo's 3:1 hybrid attention (three 512-token sliding-window layers with on-demand FP32 RoPE, followed by one global NoPE layer, with per-head Q/K RMSNorm in every layer and no learned position embedding); they must be pre-trained from scratch (GPT-2 weights cannot be loaded into them). `--drop-rate` overrides the dropout (default 0.1). For pre-training on a lot of data (1–2 epochs of FineWeb-Edu or Dolma), `--drop-rate 0.0` is better: dropout then only slows learning. To add a new size, add an entry to `MODEL_CONFIGS` in [src/supreme_robot/config.py](src/supreme_robot/config.py).
 
 #### 3. Selecting the training configuration
 
@@ -505,7 +510,7 @@ Fine-tuning works the same with `supreme_robot.finetune` instead of `supreme_rob
 
 | Befehl | Funktion |
 | --- | --- |
-| `python -m supreme_robot` (`supreme-robot`) | Pre-Training eines GPT-Modells auf WikiText-103, TinyStories oder FineWeb-Edu |
+| `python -m supreme_robot` (`supreme-robot`) | Pre-Training eines GPT-/Ergo-Modells auf WikiText-103, TinyStories, FineWeb-Edu oder Dolma |
 | `python -m supreme_robot.finetune` (`supreme-robot-finetune`) | Fine-Tuning eines vortrainierten Modells auf Instruktionen (Alpaca-Format) oder Konversationen (Chat-Format) |
 | `python -m supreme_robot.chat` (`supreme-robot-chat`) | Interaktiver Chat mit einem trainierten Modell im Terminal |
 | `python -m supreme_robot.download_data <dir>` | Lädt die ausgewählten Datensätze und den Tokenizer für den Offline-Betrieb herunter |
@@ -576,24 +581,29 @@ Der Pre-Training-Datensatz wird mit `--dataset` gewählt:
 | `wikitext` (Standard) | [Salesforce/wikitext](https://huggingface.co/datasets/Salesforce/wikitext) (`wikitext-103-raw-v1`) | ~100M Tokens, ~300 MB | Eigener Validierungs-Split | Tests des Setups. Für mehr als GPT-2 small zu klein |
 | `tinystories` | [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) | ~0,5B Tokens, ~1 GB | Eigener Validierungs-Split | Schnelle Experimente: einfache Kurzgeschichten, kleine Modelle schreiben schnell zusammenhängenden Text |
 | `fineweb-edu` | [HuggingFaceFW/fineweb-edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`sample-10BT`) | ~10B Tokens, ~28 GB | Die letzte der 14 Dateien wird zurückgehalten. Davon werden 10.000 Dokumente verwendet | Echtes Pre-Training, ab GPT-2 medium |
+| `dolma` | [allenai/dolma](https://huggingface.co/datasets/allenai/dolma) (`v1_6-sample`) | ~10B Tokens, ~16,4 GB | Der letzte `.json.gz`-Shard wird zurückgehalten. Davon werden 10.000 Dokumente verwendet | Echtes Pre-Training auf gemischten Daten (Web, Wikipedia, Bücher, Code, Paper) |
 
-- Ist `DATA_DIR` gesetzt, wird die lokale Kopie gelesen. Sie muss mit `download_data --pretrain <name>` heruntergeladen worden sein. Ohne `DATA_DIR` wird der Datensatz vom Hugging Face Hub gestreamt.
+- Ist `DATA_DIR` gesetzt, wird die lokale Kopie gelesen. Sie muss mit `download_data --pretrain <name>` heruntergeladen worden sein. Ohne `DATA_DIR` wird der Datensatz vom Hugging Face Hub (bzw. `olmo-data.org` bei Dolma) gestreamt.
 - Faustregel für die Datenmenge: etwa 20 Trainings-Tokens pro Modellparameter (GPT-2 medium: ~7B Tokens), mehr ist besser.
-- **FineWeb-Edu**: Vor dem Training zählt das Programm die Optimizer-Schritte einer Epoche, indem es den ganzen Datensatz einmal tokenisiert. Bei 10B Tokens dauert das Stunden. Mit `--steps-per-epoch 17700` lässt sich das überspringen (≈ 9,3B Trainings-Tokens / 524.288 Tokens pro Schritt, beim Standardwert von `--total-batch-tokens`). Der Wert bestimmt nur den Lernraten-Verlauf: Die Epoche endet trotzdem erst, wenn die Daten aufgebraucht sind.
-- Ein weiterer Datensatz (Parquet-Dateien mit einer `text`-Spalte) wird als Eintrag in `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py) ergänzt.
+- **FineWeb-Edu / Dolma**: Vor dem Training zählt das Programm die Optimizer-Schritte einer Epoche, indem es den ganzen Datensatz einmal tokenisiert. Bei 10B Tokens dauert das Stunden. Mit `--steps-per-epoch 17700` für FineWeb-Edu (bzw. ~19000 für Dolma; ≈ Trainings-Tokens / 524.288 beim Standardwert von `--total-batch-tokens`) lässt sich das überspringen. Der Wert bestimmt nur den Lernraten-Verlauf: Die Epoche endet trotzdem erst, wenn die Daten aufgebraucht sind.
+- Ein weiterer Datensatz (Parquet- oder JSONL-Dateien mit einer `text`-Spalte) wird als Eintrag in `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py) ergänzt.
 
 #### 2. Modellkonfiguration wählen
 
-Die Modellgröße wird mit `--model` gewählt:
+Modellgröße und Attention-Architektur werden mit `--model` gewählt:
 
-| `--model` | Parameter | `emb_dim` | `n_layers` | `n_heads` |
-| --- | --- | --- | --- | --- |
-| `gpt2-small` (Standard) | ~124M | 768 | 12 | 12 |
-| `gpt2-medium` | ~355M | 1024 | 24 | 16 |
-| `gpt2-large` | ~774M | 1280 | 36 | 20 |
-| `gpt2-xl` | ~1,5B | 1600 | 48 | 25 |
+| `--model` | Parameter | `emb_dim` | `n_layers` | `n_heads` | `context_length` | Attention / Position |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gpt2-small` (Standard) | ~163M | 768 | 12 | 12 | 1024 | Gelerntes `pos_emb`, voll kausal |
+| `gpt2-medium` | ~406M | 1024 | 24 | 16 | 1024 | Gelerntes `pos_emb`, voll kausal |
+| `gpt2-large` | ~838M | 1280 | 36 | 20 | 1024 | Gelerntes `pos_emb`, voll kausal |
+| `gpt2-xl` | ~1,6B | 1600 | 48 | 25 | 1024 | Gelerntes `pos_emb`, voll kausal |
+| `ergo-small` | ~162M | 768 | 12 | 12 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, QK-RMSNorm |
+| `ergo-medium` | ~405M | 1024 | 24 | 16 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, QK-RMSNorm |
+| `ergo-large` | ~837M | 1280 | 36 | 20 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, QK-RMSNorm |
+| `ergo-xl` | ~1,6B | 1600 | 48 | 25 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, QK-RMSNorm |
 
-Alle Presets nutzen den GPT-2-Tokenizer (Vokabular 50257) und eine Kontextlänge von 1024. `--drop-rate` überschreibt das Dropout (Standard 0,1). Für Pre-Training auf vielen Daten (1–2 Epochen FineWeb-Edu) ist `--drop-rate 0.0` besser: Dropout bremst dann nur das Lernen. Eine neue Größe wird als Eintrag in `MODEL_CONFIGS` in [src/supreme_robot/config.py](src/supreme_robot/config.py) ergänzt.
+Alle Presets nutzen den GPT-2-Tokenizer (Vokabular 50257). Die `ergo-*`-Presets verwenden Amazon Ergos 3:1-Hybrid-Attention (drei 512-Token-Sliding-Window-Layer mit On-Demand-FP32-RoPE, gefolgt von einem globalen NoPE-Layer, mit Per-Head-Q/K-RMSNorm in jedem Layer und ohne gelerntes Position-Embedding); sie müssen von Grund auf vortrainiert werden (GPT-2-Gewichte passen nicht). `--drop-rate` überschreibt das Dropout (Standard 0,1). Für Pre-Training auf vielen Daten (1–2 Epochen FineWeb-Edu oder Dolma) ist `--drop-rate 0.0` besser: Dropout bremst dann nur das Lernen. Eine neue Größe wird als Eintrag in `MODEL_CONFIGS` in [src/supreme_robot/config.py](src/supreme_robot/config.py) ergänzt.
 
 #### 3. Trainingskonfiguration wählen
 

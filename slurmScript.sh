@@ -19,7 +19,7 @@
 #   uv sync                                            # Python + packages
 #   uv run wandb login                                 # API key -> ~/.netrc
 #   uv run python -m supreme_robot.download_data <workspace>/data
-#   (select datasets: --pretrain wikitext tinystories fineweb-edu|all,
+#   (select datasets: --pretrain wikitext tinystories fineweb-edu dolma|all,
 #    --finetune small alpaca alpaca-original ultrachat smoltalk|all)
 #
 # Submit: everything after the script name goes to the training program

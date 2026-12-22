@@ -9,11 +9,18 @@ class SupremeGPTModel(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.tok_emb = nn.Embedding(cfg["vocab_size"], cfg["emb_dim"])
-        self.pos_emb = nn.Embedding(cfg["context_length"], cfg["emb_dim"])
+        pos_encoding = cfg.get("pos_encoding", "learned")
+        if pos_encoding not in ("learned", "rope_nope"):
+            raise ValueError(f"unknown pos_encoding {pos_encoding!r}")
+        self.pos_emb = (
+            nn.Embedding(cfg["context_length"], cfg["emb_dim"])
+            if pos_encoding == "learned"
+            else None
+        )
         self.drop_emb = nn.Dropout(cfg["drop_rate"])
 
         self.trf_blocks = nn.Sequential(
-            *[TransformerBlock(cfg) for _ in range(cfg["n_layers"])]
+            *[TransformerBlock(cfg, layer_idx=i) for i in range(cfg["n_layers"])]
         )
 
         self.final_norm = nn.LayerNorm(cfg["emb_dim"], eps=1e-5)
@@ -43,9 +50,9 @@ class SupremeGPTModel(nn.Module):
 
     def forward(self, in_idx):
         batch_size, seq_len = in_idx.shape
-        tok_embeds = self.tok_emb(in_idx)
-        pos_embeds = self.pos_emb(torch.arange(seq_len, device=in_idx.device))
-        x = tok_embeds + pos_embeds
+        x = self.tok_emb(in_idx)
+        if self.pos_emb is not None:
+            x = x + self.pos_emb(torch.arange(seq_len, device=in_idx.device))
         x = self.drop_emb(x)
         x = self.trf_blocks(x)
         x = self.final_norm(x)
