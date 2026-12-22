@@ -2,11 +2,17 @@ import torch.nn as nn
 
 from .attention import SupremeMultiHeadAttention
 from .feed_forward import FeedForward
+from .rope import is_global_layer
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, layer_idx: int = 0):
         super().__init__()
+
+        rope_nope = cfg.get("pos_encoding", "learned") == "rope_nope"
+        is_global = rope_nope and is_global_layer(cfg, layer_idx)
+        use_rope = rope_nope and not is_global
+        sliding_window = cfg.get("sliding_window") if use_rope else None
 
         self.att = SupremeMultiHeadAttention(
             d_in=cfg["emb_dim"],
@@ -17,6 +23,10 @@ class TransformerBlock(nn.Module):
             dropout=cfg["drop_rate"],
             num_heads=cfg["n_heads"],
             qkv_bias=cfg["qkv_bias"],
+            use_rope=use_rope,
+            rope_theta=cfg.get("rope_theta", 10_000.0),
+            sliding_window=sliding_window,
+            qk_norm=rope_nope,
         )
 
         self.ff = FeedForward(cfg)

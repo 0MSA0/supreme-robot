@@ -30,6 +30,24 @@ MODEL_CONFIGS = {
     "gpt2-xl":     {**_GPT2_BASE, "emb_dim": 1600, "n_layers": 48, "n_heads": 25},
 }
 
+# Amazon Ergo-style hybrid attention: 3 local sliding-window RoPE layers, then
+# 1 global NoPE layer; per-head Q/K RMSNorm in every layer;
+_ERGO_BASE = {
+    **_GPT2_BASE,
+    "context_length": 2048,
+    "qkv_bias": False,
+    "pos_encoding": "rope_nope",
+    "sliding_window": 512,   # tokens a local layer attends to (including itself)
+    "global_every": 4,       # every 4th layer is global / NoPE
+    "rope_theta": 10_000.0,
+}
+MODEL_CONFIGS.update({
+    "ergo-small":  {**_ERGO_BASE, "emb_dim": 768,  "n_layers": 12, "n_heads": 12},
+    "ergo-medium": {**_ERGO_BASE, "emb_dim": 1024, "n_layers": 24, "n_heads": 16},
+    "ergo-large":  {**_ERGO_BASE, "emb_dim": 1280, "n_layers": 36, "n_heads": 20},
+    "ergo-xl":     {**_ERGO_BASE, "emb_dim": 1600, "n_layers": 48, "n_heads": 25},
+})
+
 
 def default_run_name():
     # The SLURM job ID is the same on all ranks and kept by a requeued job

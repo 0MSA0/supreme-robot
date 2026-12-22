@@ -1,7 +1,9 @@
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from .residual_projection import ResidualProjection
+from .rope import RotaryEmbedding
 
 
 class SupremeMultiHeadAttention(nn.Module):
@@ -10,14 +12,21 @@ class SupremeMultiHeadAttention(nn.Module):
         d_in: int,
         d_out: int,
         d_k: int,
-        context_length: int,  # kept for API compatibility; no mask buffer needed anymore
+        context_length: int,  # kept for API compatibility; RoPE and window masks are built on demand
         temperature: float,
         dropout: float,
         num_heads: int,
         qkv_bias=False,
+        *,
+        use_rope: bool = False,
+        rope_theta: float = 10_000.0,
+        sliding_window: int | None = None,
+        qk_norm: bool = False,
     ):
         super().__init__()
         assert d_k % num_heads == 0, "d_k must be divisible by num_heads"
+        if sliding_window is not None and sliding_window < 1:
+            raise ValueError(f"sliding_window must be >= 1, got {sliding_window}")
 
         self.d_out = d_out
         self.d_k = d_k
@@ -25,6 +34,7 @@ class SupremeMultiHeadAttention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = d_k // num_heads
         self.dropout_p = dropout
+        self.sliding_window = sliding_window
 
         # Same scaling as before: softmax(QK^T / (sqrt(head_dim) * temperature))
         self.scale = 1.0 / (self.head_dim**0.5 * temperature)
@@ -33,6 +43,11 @@ class SupremeMultiHeadAttention(nn.Module):
         self.W_query = nn.Linear(d_in, d_k, bias=qkv_bias)
         self.W_value = nn.Linear(d_in, d_k, bias=qkv_bias)
         self.out_proj = ResidualProjection(d_k, d_out)  # scaled init, see SupremeGPTModel
+
+        # Ergo: per-head RMSNorm on queries and keys (1-D weights -> no weight decay)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6) if qk_norm else None
+        self.rope = RotaryEmbedding(self.head_dim, rope_theta) if use_rope else None
 
     def forward(self, x):
         b, num_tokens, _ = x.shape
@@ -43,15 +58,35 @@ class SupremeMultiHeadAttention(nn.Module):
         k = self.W_key(x).view(b, num_tokens, h, hd).transpose(1, 2)
         v = self.W_value(x).view(b, num_tokens, h, hd).transpose(1, 2)
 
-        # Fused kernel: FlashAttention for fp16/bf16 on CUDA (falls back
-        # automatically to mem-efficient / math kernels otherwise).
-        # is_causal=True replaces the explicit mask (no mask tensor -> flash-eligible).
-        context_vec = F.scaled_dot_product_attention(
-            q, k, v,
-            dropout_p=self.dropout_p if self.training else 0.0,
-            is_causal=True,
-            scale=self.scale,
-        )
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+        if self.rope is not None:
+            q = self.rope(q)
+            k = self.rope(k)
+
+        dropout_p = self.dropout_p if self.training else 0.0
+
+        # Fused kernel: FlashAttention for fp16/bf16 on CUDA when is_causal=True
+        # (falls back to mem-efficient / math kernels with an explicit mask).
+        # For sequences <= sliding_window the window mask equals a plain causal mask.
+        if self.sliding_window is not None and num_tokens > self.sliding_window:
+            idx = torch.arange(num_tokens, device=x.device)
+            dist = idx[:, None] - idx[None, :]  # query - key
+            attn_mask = (dist >= 0) & (dist < self.sliding_window)
+            context_vec = F.scaled_dot_product_attention(
+                q, k, v,
+                attn_mask=attn_mask,
+                dropout_p=dropout_p,
+                scale=self.scale,
+            )
+        else:
+            context_vec = F.scaled_dot_product_attention(
+                q, k, v,
+                dropout_p=dropout_p,
+                is_causal=True,
+                scale=self.scale,
+            )
 
         # (b, h, T, hd) -> (b, T, d_k)
         context_vec = context_vec.transpose(1, 2).reshape(b, num_tokens, self.d_k)

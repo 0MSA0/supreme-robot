@@ -4,6 +4,7 @@ from supreme_robot.attention import SupremeMultiHeadAttention
 from supreme_robot.feed_forward import FeedForward
 from supreme_robot.generate import generate, test_text
 from supreme_robot.gpt_model import SupremeGPTModel
+from supreme_robot.rope import RotaryEmbedding
 from supreme_robot.streaming_data_loader import (
     StreamingSupremeDataset,
     create_streaming_dataloader,
@@ -19,6 +20,7 @@ from supreme_robot.transformer import TransformerBlock
 __all__ = [
     "SupremeGPTModel",
     "SupremeMultiHeadAttention",
+    "RotaryEmbedding",
     "TransformerBlock",
     "FeedForward",
     "StreamingSupremeDataset",
