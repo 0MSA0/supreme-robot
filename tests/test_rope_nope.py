@@ -1,9 +1,11 @@
 import gzip
+import importlib.util
 import json
 import math
 import os
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,9 +13,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from supreme_robot.attention import SupremeMultiHeadAttention
+from supreme_robot.attention import SupremeMultiHeadAttention, sliding_window_block_mask
 from supreme_robot.config import MODEL_CONFIGS, WEIGHTS_PATH, model_config_for, parse_args
 from supreme_robot.download_data import parse_args as parse_download_args
+from supreme_robot.feed_forward import FeedForward, ReLUSquared
 from supreme_robot.generate import load_weights_file
 from supreme_robot.gpt_model import SupremeGPTModel
 from supreme_robot.rope import RotaryEmbedding, is_global_layer
@@ -26,7 +29,7 @@ from supreme_robot.streaming_data_loader import (
 from supreme_robot.trainer import param_groups_for_weight_decay
 
 
-def _tiny_ergo_cfg(**overrides):
+def _tiny_jensen_gpt_cfg(**overrides):
     cfg = {
         "vocab_size": 64,
         "context_length": 32,
@@ -36,6 +39,8 @@ def _tiny_ergo_cfg(**overrides):
         "temperature": 1.0,
         "drop_rate": 0.0,
         "qkv_bias": False,
+        "norm": "rmsnorm",
+        "ffn": "relu2",
         "pos_encoding": "rope_nope",
         "sliding_window": 8,
         "global_every": 4,
@@ -77,24 +82,34 @@ class _CharTokenizer:
         return [1 + (ord(c) % 60) for c in text]
 
 
-class TestErgoRopeNope(unittest.TestCase):
-    def test_ergo_presets_and_layer_schedule(self):
+class TestJensenGptRopeNope(unittest.TestCase):
+    def test_jensen_gpt_presets_and_layer_schedule(self):
         for size in ("small", "medium", "large", "xl"):
-            cfg = MODEL_CONFIGS[f"ergo-{size}"]
+            cfg = MODEL_CONFIGS[f"jensen-gpt-{size}"]
             self.assertEqual(cfg["context_length"], 2048)
             self.assertEqual(cfg["sliding_window"], 512)
             self.assertEqual(cfg["global_every"], 4)
             self.assertEqual(cfg["pos_encoding"], "rope_nope")
+            self.assertEqual(cfg["norm"], "rmsnorm")
+            self.assertEqual(cfg["ffn"], "relu2")
+            self.assertEqual(cfg["drop_rate"], 0.0)
             self.assertFalse(cfg["qkv_bias"])
 
-        cfg = {**MODEL_CONFIGS["ergo-small"], "vocab_size": 128, "emb_dim": 48, "n_heads": 6}
+        cfg = {**MODEL_CONFIGS["jensen-gpt-small"], "vocab_size": 128, "emb_dim": 48, "n_heads": 6}
         model = SupremeGPTModel(cfg)
         self.assertIsNone(model.pos_emb)
 
         global_indices = {i for i in range(cfg["n_layers"]) if is_global_layer(cfg, i)}
         self.assertEqual(global_indices, {3, 7, 11})
 
+        # RMSNorm everywhere in the residual stream, no LayerNorm left
+        self.assertIsInstance(model.final_norm, nn.RMSNorm)
+        self.assertFalse(any(isinstance(m, nn.LayerNorm) for m in model.modules()))
+
         for i, block in enumerate(model.trf_blocks):
+            self.assertIsInstance(block.ff.layers[1], ReLUSquared)
+            self.assertIsInstance(block.norm1, nn.RMSNorm)
+            self.assertIsInstance(block.norm2, nn.RMSNorm)
             att = block.att
             self.assertIsInstance(att.q_norm, nn.RMSNorm)
             self.assertIsInstance(att.k_norm, nn.RMSNorm)
@@ -119,8 +134,17 @@ class TestErgoRopeNope(unittest.TestCase):
             "qkv_bias": True,
         }
         self.assertNotIn("pos_encoding", MODEL_CONFIGS["gpt2-small"])
+        self.assertNotIn("norm", MODEL_CONFIGS["gpt2-small"])
         model = SupremeGPTModel(cfg)
         self.assertIsInstance(model.pos_emb, nn.Embedding)
+        self.assertIsInstance(model.final_norm, nn.LayerNorm)
+        self.assertFalse(any(isinstance(m, nn.RMSNorm) for m in model.modules()))
+        with self.assertRaises(ValueError):
+            SupremeGPTModel({**cfg, "norm": "batchnorm"})
+        self.assertNotIn("ffn", MODEL_CONFIGS["gpt2-small"])
+        self.assertIsInstance(model.trf_blocks[0].ff.layers[1], nn.GELU)
+        with self.assertRaises(ValueError):
+            SupremeGPTModel({**cfg, "ffn": "swish"})
         sd_keys = set(model.state_dict().keys())
         self.assertIn("pos_emb.weight", sd_keys)
         self.assertFalse(any("q_norm" in k or "k_norm" in k or "rope" in k for k in sd_keys))
@@ -135,6 +159,14 @@ class TestErgoRopeNope(unittest.TestCase):
             state_dict, model_config, _ = load_weights_file(WEIGHTS_PATH)
             gpt2 = SupremeGPTModel(model_config)
             gpt2.load_state_dict(state_dict, strict=True)
+
+    def test_relu_squared(self):
+        x = torch.tensor([-2.0, -0.5, 0.0, 0.5, 3.0])
+        self.assertTrue(torch.equal(ReLUSquared()(x), torch.tensor([0.0, 0.0, 0.0, 0.25, 9.0])))
+        # Same parameter names as the GELU network: only the activation differs
+        gelu_keys = set(FeedForward(_tiny_jensen_gpt_cfg(ffn="gelu")).state_dict())
+        relu2_keys = set(FeedForward(_tiny_jensen_gpt_cfg()).state_dict())
+        self.assertEqual(gelu_keys, relu2_keys)
 
     def test_rope_relative_position_and_norm(self):
         for dtype in (torch.float32, torch.bfloat16):
@@ -165,9 +197,9 @@ class TestErgoRopeNope(unittest.TestCase):
                     # Rotation is computed in fp32 and cast back to bf16
                     self.assertTrue(torch.equal(rq, rope(q.float()).to(torch.bfloat16)))
 
-    def test_ergo_runs_beyond_training_context_length(self):
+    def test_jensen_gpt_runs_beyond_training_context_length(self):
         torch.manual_seed(1)
-        cfg = _tiny_ergo_cfg(context_length=32, sliding_window=8, n_layers=4)
+        cfg = _tiny_jensen_gpt_cfg(context_length=32, sliding_window=8, n_layers=4)
         model = SupremeGPTModel(cfg).eval()
         # 3x the configured context_length: no fixed RoPE or mask buffer cap
         idx = torch.randint(0, cfg["vocab_size"], (2, 96))
@@ -231,9 +263,52 @@ class TestErgoRopeNope(unittest.TestCase):
                     expected = _manual_attention_reference(att, x)
                 self.assertTrue(torch.allclose(actual, expected, atol=1e-5))
 
-    def test_full_ergo_model_causality(self):
+    def test_flex_attention_path_matches_manual_reference(self):
+        torch.manual_seed(6)
+        d, h, T, w = 32, 4, 40, 6
+        att = SupremeMultiHeadAttention(
+            d_in=d, d_out=d, d_k=d, context_length=T, temperature=1.0,
+            dropout=0.0, num_heads=h, qkv_bias=False,
+            use_rope=True, sliding_window=w, qk_norm=True,
+        ).eval()
+        x = torch.randn(2, T, d)
+        block_mask = sliding_window_block_mask(w, T, x.device)
+        self.assertIs(block_mask, sliding_window_block_mask(w, T, x.device))  # cached
+        with torch.no_grad(), warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # eager flex_attention warns it is unfused
+            actual = att(x, block_mask=block_mask)
+            expected = _manual_attention_reference(att, x)
+            fallback = att(x)
+        self.assertTrue(torch.allclose(actual, expected, atol=1e-5))
+        self.assertTrue(torch.allclose(fallback, expected, atol=1e-5))
+
+    def test_flex_block_mask_only_when_compiled_on_cuda(self):
+        cfg = _tiny_jensen_gpt_cfg(context_length=32, sliding_window=8)
+        model = SupremeGPTModel(cfg).eval()
+        # Eager / CPU: keep the SDPA fallback
+        self.assertIsNone(model._local_block_mask(32, torch.device("cpu")))
+        if torch.cuda.is_available():
+            self.assertIsNone(model._local_block_mask(32, torch.device("cuda")))
+        # GPT-2 presets never use it
+        gpt2 = SupremeGPTModel({**cfg, "pos_encoding": "learned"})
+        self.assertIsNone(gpt2.sliding_window)
+
+    @unittest.skipUnless(torch.cuda.is_available() and importlib.util.find_spec("triton"),
+                         "needs CUDA and Triton for torch.compile")
+    def test_compiled_flex_matches_sdpa_fallback(self):
+        torch.manual_seed(7)
+        cfg = _tiny_jensen_gpt_cfg(context_length=256, sliding_window=64, n_layers=4,
+                             emb_dim=128, n_heads=2)
+        model = SupremeGPTModel(cfg).cuda().eval()
+        idx = torch.randint(0, cfg["vocab_size"], (2, 256), device="cuda")
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            eager = model(idx).float()  # eager: SDPA with explicit mask
+            compiled = torch.compile(model)(idx).float()  # compiled: FlexAttention
+        self.assertTrue(torch.allclose(compiled, eager, atol=5e-2, rtol=5e-2))
+
+    def test_full_jensen_gpt_model_causality(self):
         torch.manual_seed(4)
-        cfg = _tiny_ergo_cfg(context_length=24, sliding_window=6, n_layers=8)
+        cfg = _tiny_jensen_gpt_cfg(context_length=24, sliding_window=6, n_layers=8)
         model = SupremeGPTModel(cfg).eval()
         idx = torch.randint(0, cfg["vocab_size"], (2, 20))
         idx_perturbed = idx.clone()
@@ -244,9 +319,9 @@ class TestErgoRopeNope(unittest.TestCase):
         self.assertTrue(torch.allclose(out1[:, :12, :], out2[:, :12, :], atol=1e-5))
         self.assertFalse(torch.allclose(out1[:, 12:, :], out2[:, 12:, :], atol=1e-4))
 
-    def test_ergo_state_dict_weight_decay_and_training_smoke(self):
+    def test_jensen_gpt_state_dict_weight_decay_and_training_smoke(self):
         torch.manual_seed(5)
-        cfg = _tiny_ergo_cfg(context_length=24, sliding_window=6, n_layers=4)
+        cfg = _tiny_jensen_gpt_cfg(context_length=24, sliding_window=6, n_layers=4)
         model = SupremeGPTModel(cfg)
 
         # Round-trip state_dict with strict=True
@@ -259,7 +334,10 @@ class TestErgoRopeNope(unittest.TestCase):
         # RMSNorm weights are 1-D -> must land in the no-decay group
         groups = param_groups_for_weight_decay(model, weight_decay=0.1)
         no_decay_ids = {id(p) for p in groups[1]["params"]}
+        self.assertIn(id(model.final_norm.weight), no_decay_ids)
         for block in model.trf_blocks:
+            self.assertIn(id(block.norm1.weight), no_decay_ids)
+            self.assertIn(id(block.norm2.weight), no_decay_ids)
             self.assertIn(id(block.att.q_norm.weight), no_decay_ids)
             self.assertIn(id(block.att.k_norm.weight), no_decay_ids)
 
@@ -333,9 +411,9 @@ class TestErgoRopeNope(unittest.TestCase):
                 self.assertEqual(x.shape, (2, 16))
                 self.assertEqual(y.shape, (2, 16))
 
-    def test_cli_lists_ergo_and_dolma(self):
-        args = parse_args(["--model", "ergo-small", "--dataset", "dolma"])
-        self.assertEqual(args.model, "ergo-small")
+    def test_cli_lists_jensen_gpt_and_dolma(self):
+        args = parse_args(["--model", "jensen-gpt-small", "--dataset", "dolma"])
+        self.assertEqual(args.model, "jensen-gpt-small")
         self.assertEqual(args.dataset, "dolma")
         cfg = model_config_for(args)
         self.assertEqual(cfg["context_length"], 2048)

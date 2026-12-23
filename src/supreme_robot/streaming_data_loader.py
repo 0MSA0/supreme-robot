@@ -92,13 +92,19 @@ def _url_list_entries(spec):
     return sorted(urls)
 
 
+# Seconds without any data from the server before a download is aborted (a
+# stalled connection would otherwise hang forever); rerunning download_data
+# resumes, since finished files are skipped
+DOWNLOAD_TIMEOUT = 60
+
+
 def _download_url(url, dest):
     """Download url to dest atomically via a .part file; skip if dest exists."""
     if dest.exists():
         return False
     part = dest.with_name(dest.name + ".part")
     try:
-        with urllib.request.urlopen(url) as response, open(part, "wb") as out:
+        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response, open(part, "wb") as out:
             shutil.copyfileobj(response, out)
         part.replace(dest)
     except BaseException:
