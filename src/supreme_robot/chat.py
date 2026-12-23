@@ -62,6 +62,69 @@ STOPS = {
 }
 
 
+# ── prompt format and model loading (shared with the REST API) ──────────────
+
+def build_prompt_ids(messages, mode, tokenizer, budget):
+    """(token ids, number of dropped messages) of the prompt for a list of
+    {role, content} messages (roles system, user, assistant; the last one is
+    the user's) in the format of mode ("chat", "conversation" or "instruct").
+    Drops the oldest user/assistant messages until the prompt fits into
+    budget tokens; system messages are kept."""
+    if mode == "instruct":
+        # Alpaca: only the last message, as one instruction
+        prompt, _ = format_example({"instruction": messages[-1]["content"].strip(), "output": ""})
+        return tokenizer.encode_ordinary(prompt)[-budget:], 0
+
+    system = [m for m in messages if m["role"] == "system"]
+    turns = [m for m in messages if m["role"] != "system"]
+    dropped = 0
+    while True:
+        if mode == "conversation":
+            ids, _ = encode_conversations([system + turns], tokenizer,
+                                          add_generation_prompt=True)[0]
+        else:
+            text = "".join(m["content"].strip() + "\n\n" for m in system)
+            for m in turns:
+                speaker = "User" if m["role"] == "user" else "Assistant"
+                text += f"{speaker}: {m['content']}\n"
+            text += "Assistant:"
+            ids = tokenizer.encode_ordinary(text)
+        if len(ids) <= budget or len(turns) <= 1:
+            return ids[-budget:], dropped
+        # Drop the oldest message, and the answer to it, so the prompt
+        # still starts with a user message
+        turns.pop(0)
+        dropped += 1
+        if len(turns) > 1 and turns[0]["role"] == "assistant":
+            turns.pop(0)
+            dropped += 1
+
+
+def load_chat_model(checkpoint_dir):
+    """(model on the device in eval mode, model config, checkpoint meta,
+    weights file): the newest checkpoint in checkpoint_dir, else the
+    pretrained GPT-2 weights."""
+    source = find_latest_checkpoint(checkpoint_dir) or WEIGHTS_PATH
+    # load_weights_file prints which file it loads
+    state_dict, model_config, meta = load_weights_file(source)
+    model = SupremeGPTModel(model_config)
+    model.load_state_dict(state_dict, strict=True)
+    model.to(get_device()).eval()
+    return model, model_config, meta, source
+
+
+def safe_prefix(text, stops):
+    """The part of text that can be shown already: without an unfinished UTF-8
+    character at the end, nor an end that might grow into a stop sequence."""
+    text = text.rstrip("�")
+    for stop in stops:
+        for n in range(len(stop) - 1, 0, -1):
+            if text.endswith(stop[:n]):
+                text = text[:-n]
+                break
+    return text
+
+
 # ── terminal styling ─────────────────────────────────────────────────────────
 
 class Style:
@@ -149,29 +212,16 @@ class ChatSession:
             prompt, _ = format_example({"instruction": user_text.strip(), "output": ""})
             return self.tokenizer.encode_ordinary(prompt)[-self.prompt_budget():]
 
-        turns = list(self.turns)
         system = self.effective_system().strip()
-        while True:
-            if self.mode == "conversation":
-                messages = [{"role": "system", "content": system}] if system else []
-                for user, assistant in turns:
-                    messages += [{"role": "user", "content": user},
-                                 {"role": "assistant", "content": assistant}]
-                messages.append({"role": "user", "content": user_text})
-                ids, _ = encode_conversations([messages], self.tokenizer,
-                                              add_generation_prompt=True)[0]
-            else:
-                text = (system + "\n\n") if system else ""
-                for user, assistant in turns:
-                    text += f"User: {user}\nAssistant: {assistant}\n"
-                text += f"User: {user_text}\nAssistant:"
-                ids = self.tokenizer.encode_ordinary(text)
-            if len(ids) <= self.prompt_budget() or not turns:
-                if len(turns) < len(self.turns):
-                    dropped = len(self.turns) - len(turns)
-                    self.note(f"(context full: oldest {dropped} turn(s) no longer seen by the model)")
-                return ids[-self.prompt_budget():]
-            turns.pop(0)
+        messages = [{"role": "system", "content": system}] if system else []
+        for user, assistant in self.turns:
+            messages += [{"role": "user", "content": user},
+                         {"role": "assistant", "content": assistant}]
+        messages.append({"role": "user", "content": user_text})
+        ids, dropped = build_prompt_ids(messages, self.mode, self.tokenizer, self.prompt_budget())
+        if dropped:
+            self.note(f"(context full: oldest {dropped // 2} turn(s) no longer seen by the model)")
+        return ids
 
     def prompt_budget(self):
         return max(1, self.context_length - self.max_new_tokens)
@@ -224,7 +274,7 @@ class ChatSession:
                 if cut >= 0:
                     show(text[:cut].rstrip()[len(emitted):])
                     break
-                safe = _safe_prefix(text, stops)
+                safe = safe_prefix(text, stops)
                 if len(safe) > len(emitted):
                     show(safe[len(emitted):])
             else:
@@ -456,18 +506,6 @@ class ChatSession:
             return "\n".join(lines).lstrip("﻿")  # BOM from piped input on Windows
 
 
-def _safe_prefix(text, stops):
-    """The part of text that can be shown already: without an unfinished UTF-8
-    character at the end, nor an end that might grow into a stop sequence."""
-    text = text.rstrip("�")
-    for stop in stops:
-        for n in range(len(stop) - 1, 0, -1):
-            if text.endswith(stop[:n]):
-                text = text[:-n]
-                break
-    return text
-
-
 def _shorten(text, width):
     return text if len(text) <= width else "…" + text[-(width - 1):]
 
@@ -526,13 +564,7 @@ def main(argv=None):
 
     checkpoint_dir = args.checkpoint_dir or CHECKPOINT_ROOT / args.run_name
     print(style("Loading model…", "gray"))
-    source = find_latest_checkpoint(checkpoint_dir) or WEIGHTS_PATH
-    # load_weights_file prints which file it loads
-    state_dict, model_config, meta = load_weights_file(source)
-    model = SupremeGPTModel(model_config)
-    model.load_state_dict(state_dict, strict=True)
-    model.to(get_device()).eval()
-    del state_dict
+    model, model_config, meta, source = load_chat_model(checkpoint_dir)
     if args.mode is None:
         args.mode = MODE_FOR_FORMAT.get(meta.get("prompt_format", ""), "chat")
 
