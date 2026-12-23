@@ -1,8 +1,9 @@
 import torch
 import torch.nn as nn
 
+from .attention import sliding_window_block_mask
 from .residual_projection import ResidualProjection
-from .transformer import TransformerBlock
+from .transformer import TransformerBlock, make_norm
 
 
 class SupremeGPTModel(nn.Module):
@@ -23,8 +24,12 @@ class SupremeGPTModel(nn.Module):
             *[TransformerBlock(cfg, layer_idx=i) for i in range(cfg["n_layers"])]
         )
 
-        self.final_norm = nn.LayerNorm(cfg["emb_dim"], eps=1e-5)
+        self.final_norm = make_norm(cfg)
         self.out_head = nn.Linear(cfg["emb_dim"], cfg["vocab_size"], bias=False)
+
+        # Sliding-window layers use FlexAttention when possible, see _local_block_mask
+        self.sliding_window = cfg.get("sliding_window") if pos_encoding == "rope_nope" else None
+        self.attn_drop_rate = cfg["drop_rate"]
 
         # GPT-2 style init. Loading pretrained weights overwrites this.
         self.init_std = cfg.get("init_std", 0.02)
@@ -48,13 +53,26 @@ class SupremeGPTModel(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=self.init_std)
 
+    def _local_block_mask(self, seq_len, device):
+        """FlexAttention block mask for the sliding-window layers, or None to
+        keep the SDPA fallback. Flex is only worth it compiled on CUDA (eager
+        it runs an unfused reference implementation) and has no attention
+        dropout. Built once per forward and shared by all local layers."""
+        if (self.sliding_window is None or seq_len <= self.sliding_window
+                or device.type != "cuda" or not torch.compiler.is_compiling()
+                or (self.training and self.attn_drop_rate > 0)):
+            return None
+        return sliding_window_block_mask(self.sliding_window, seq_len, device)
+
     def forward(self, in_idx):
         batch_size, seq_len = in_idx.shape
         x = self.tok_emb(in_idx)
         if self.pos_emb is not None:
             x = x + self.pos_emb(torch.arange(seq_len, device=in_idx.device))
         x = self.drop_emb(x)
-        x = self.trf_blocks(x)
+        local_block_mask = self._local_block_mask(seq_len, in_idx.device)
+        for block in self.trf_blocks:
+            x = block(x, local_block_mask)
         x = self.final_norm(x)
         logits = self.out_head(x)
         return logits

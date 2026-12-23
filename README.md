@@ -25,7 +25,7 @@ A GPT-style large language model built from scratch in PyTorch, for educational 
 
 | Command | What it does |
 | --- | --- |
-| `python -m supreme_robot` (`supreme-robot`) | Pre-trains a GPT/Ergo model on WikiText-103, TinyStories, FineWeb-Edu or Dolma |
+| `python -m supreme_robot` (`supreme-robot`) | Pre-trains a GPT-2 or JENSEN-GPT model on WikiText-103, TinyStories, FineWeb-Edu or Dolma |
 | `python -m supreme_robot.finetune` (`supreme-robot-finetune`) | Fine-tunes a pre-trained model on instructions (Alpaca format) or conversations (chat format) |
 | `python -m supreme_robot.chat` (`supreme-robot-chat`) | Interactive chat with a trained model in the terminal |
 | `python -m supreme_robot.download_data <dir>` | Downloads the selected datasets and the tokenizer for offline use |
@@ -61,7 +61,7 @@ uv run python -m supreme_robot.download_data <workspace>/data \
     --pretrain fineweb-edu --finetune smoltalk alpaca
 ```
 
-- Use a workspace or another filesystem that **all nodes can see** for `<workspace>/data`, and later also for `CHECKPOINT_ROOT`. FineWeb-Edu alone takes ~28 GB, so the home directory is usually too small.
+- Use a workspace or another filesystem that **all nodes can see** for `<workspace>/data`, and later also for `CHECKPOINT_ROOT`. FineWeb-Edu alone takes ~28 GB (Dolma ~16 GB), so the home directory is usually too small.
 - You can run `download_data` again at any time to add more datasets. Files that are already there are skipped.
 - Folder layout: pre-training datasets go to `<data>/pretrain/<name>/`, instruction datasets to `<data>/instruct/`, the tokenizer to `<data>/tiktoken/`.
 
@@ -96,12 +96,14 @@ Choose the pre-training dataset with `--dataset`:
 | `wikitext` (default) | [Salesforce/wikitext](https://huggingface.co/datasets/Salesforce/wikitext) (`wikitext-103-raw-v1`) | ~100M tokens, ~300 MB | Its own validation split | Tests of the setup. Too small for more than GPT-2 small |
 | `tinystories` | [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) | ~0.5B tokens, ~1 GB | Its own validation split | Fast experiments: simple short stories, small models quickly write coherent text |
 | `fineweb-edu` | [HuggingFaceFW/fineweb-edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`sample-10BT`) | ~10B tokens, ~28 GB | The last of the 14 files is held out. 10,000 documents from it are used | Real pre-training, from GPT-2 medium upwards |
-| `dolma` | [allenai/dolma](https://huggingface.co/datasets/allenai/dolma) (`v1_6-sample`) | ~10B tokens, ~16.4 GB | The last `.json.gz` shard is held out. 10,000 documents from it are used | Real pre-training on a diverse mix (web, Wikipedia, books, code, papers) |
+| `dolma` | [allenai/dolma](https://huggingface.co/datasets/allenai/dolma) (`v1_6-sample`) | ~8–10B tokens, ~16.4 GB | The last `.json.gz` shard is held out. 10,000 documents from it are used | Real pre-training on a diverse mix (web, Wikipedia, books, code, papers) |
 
 - With `DATA_DIR` set, the local copy is read. It must have been downloaded with `download_data --pretrain <name>`. Without `DATA_DIR`, the dataset is streamed from the Hugging Face Hub (or `olmo-data.org` for Dolma).
 - Rule of thumb for the amount of data: about 20 training tokens per model parameter (GPT-2 medium: ~7B tokens), more is better.
-- **FineWeb-Edu / Dolma**: before training, the program counts the optimizer steps of one epoch by tokenizing the whole dataset once, which takes hours for 10B tokens. Skip it with `--steps-per-epoch 17700` for FineWeb-Edu (or ~19000 for Dolma; ≈ training tokens / 524,288 with the default `--total-batch-tokens`). The value only shapes the learning-rate schedule: the epoch still ends when the data runs out.
-- To add another dataset (Parquet or JSONL files with a `text` column), add an entry to `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py).
+- **FineWeb-Edu / Dolma: skip the counting pass.** Before training, the program counts the optimizer steps of one epoch by tokenizing the whole dataset once. For 10B tokens this takes hours. `--steps-per-epoch` skips it (≈ training tokens / 524,288 with the default `--total-batch-tokens`). The value only shapes the learning-rate schedule: the epoch still ends when the data runs out.
+  - FineWeb-Edu: `--steps-per-epoch 17700`.
+  - Dolma: between ~15000 and ~19000, because its exact size is not published. Let a short test job count it once (the log prints `… optimizer steps per epoch`) and use that number.
+- To add another dataset (Parquet or JSONL files with a `text` column, in a Hugging Face repo or, like Dolma, listed in a URL file `url_list`), add an entry to `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py).
 
 #### 2. Selecting the model configuration
 
@@ -113,12 +115,29 @@ Choose the model size and attention architecture with `--model`:
 | `gpt2-medium` | ~406M | 1024 | 24 | 16 | 1024 | Learned `pos_emb`, full causal |
 | `gpt2-large` | ~838M | 1280 | 36 | 20 | 1024 | Learned `pos_emb`, full causal |
 | `gpt2-xl` | ~1.6B | 1600 | 48 | 25 | 1024 | Learned `pos_emb`, full causal |
-| `ergo-small` | ~162M | 768 | 12 | 12 | 2048 | 3:1 SWA-512 RoPE / global NoPE, QK-RMSNorm |
-| `ergo-medium` | ~405M | 1024 | 24 | 16 | 2048 | 3:1 SWA-512 RoPE / global NoPE, QK-RMSNorm |
-| `ergo-large` | ~837M | 1280 | 36 | 20 | 2048 | 3:1 SWA-512 RoPE / global NoPE, QK-RMSNorm |
-| `ergo-xl` | ~1.6B | 1600 | 48 | 25 | 2048 | 3:1 SWA-512 RoPE / global NoPE, QK-RMSNorm |
+| `jensen-gpt-small` | ~162M | 768 | 12 | 12 | 2048 | 3:1 SWA-512 RoPE / global NoPE, RMSNorm (incl. QK-Norm), ReLU² FFN |
+| `jensen-gpt-medium` | ~405M | 1024 | 24 | 16 | 2048 | 3:1 SWA-512 RoPE / global NoPE, RMSNorm (incl. QK-Norm), ReLU² FFN |
+| `jensen-gpt-large` | ~837M | 1280 | 36 | 20 | 2048 | 3:1 SWA-512 RoPE / global NoPE, RMSNorm (incl. QK-Norm), ReLU² FFN |
+| `jensen-gpt-xl` | ~1.6B | 1600 | 48 | 25 | 2048 | 3:1 SWA-512 RoPE / global NoPE, RMSNorm (incl. QK-Norm), ReLU² FFN |
 
-All presets use the GPT-2 tokenizer (vocabulary 50257). The `ergo-*` presets use Amazon Ergo's 3:1 hybrid attention (three 512-token sliding-window layers with on-demand FP32 RoPE, followed by one global NoPE layer, with per-head Q/K RMSNorm in every layer and no learned position embedding); they must be pre-trained from scratch (GPT-2 weights cannot be loaded into them). `--drop-rate` overrides the dropout (default 0.1). For pre-training on a lot of data (1–2 epochs of FineWeb-Edu or Dolma), `--drop-rate 0.0` is better: dropout then only slows learning. To add a new size, add an entry to `MODEL_CONFIGS` in [src/supreme_robot/config.py](src/supreme_robot/config.py).
+All presets use the GPT-2 tokenizer (vocabulary 50257). To add a new size, add an entry to `MODEL_CONFIGS` in [src/supreme_robot/config.py](src/supreme_robot/config.py).
+
+**GPT-2 vs. JENSEN-GPT.** The `jensen-gpt-*` presets keep the structure of GPT-2 but change some parts, following the architecture of Amazon Ergo:
+
+| Part | `gpt2-*` | `jensen-gpt-*` |
+| --- | --- | --- |
+| Attention | Every layer sees all earlier tokens | 3 of 4 layers are *local*: each token only sees the last 512 tokens (sliding window, SWA). Every 4th layer is *global* and sees all earlier tokens |
+| Position information | Learned position embedding (`pos_emb`), added once at the input | Local layers: rotary position encoding (RoPE, computed in FP32). Global layers: none (NoPE) |
+| Normalization | LayerNorm | RMSNorm, plus RMSNorm on the queries and keys of every head (QK-Norm) |
+| Feed-forward network | GELU | ReLU², i.e. relu(x)² |
+| Context length | 1024 | 2048 |
+| Dropout (default) | 0.1 | 0.0 |
+
+JENSEN-GPT models must be pre-trained from scratch: the GPT-2 weights in `weights/` don't fit them.
+
+**Speed.** Global layers use FlashAttention (PyTorch SDPA). Local layers use FlexAttention, which skips the parts of the attention matrix outside the window. FlexAttention only runs with `torch.compile` on CUDA and without dropout. Otherwise (`--no-compile`, CPU, or dropout > 0 during training) the local layers fall back to SDPA with a mask: same result, but slower, because the full attention matrix is computed.
+
+**Dropout.** `--drop-rate` overrides the preset's value. For pre-training on a lot of data (1–2 epochs of FineWeb-Edu or Dolma), `--drop-rate 0.0` is better for GPT-2 too: dropout then only slows learning.
 
 #### 3. Selecting the training configuration
 
@@ -146,7 +165,7 @@ Run options:
 | `--stop-margin` | 600 | Seconds before the job's end at which to save and stop |
 | `--wandb-project` | `supreme-robot-torch` | Weights & Biases project |
 
-**Effective batch size:** the gradient accumulation steps are computed as `total_batch_tokens / (micro_batch_size × 1024 × number of GPUs)`. Example: GPT-2 medium with `--micro-batch-size 16` on 8 GPUs → 524,288 / (16 × 1024 × 8) = 4 micro-batches per optimizer step. If a GPU runs out of memory, lower `--micro-batch-size`. The optimizer still sees the same batch size, so the training does not change.
+**Effective batch size:** the gradient accumulation steps are computed as `total_batch_tokens / (micro_batch_size × context_length × number of GPUs)`, with `context_length` 1024 for `gpt2-*` and 2048 for `jensen-gpt-*`. Example: GPT-2 medium with `--micro-batch-size 16` on 8 GPUs → 524,288 / (16 × 1024 × 8) = 4 micro-batches per optimizer step. A JENSEN-GPT sequence is twice as long, so `--micro-batch-size 8` gives the same tokens per micro-batch and the same 4 micro-batches. If a GPU runs out of memory, lower `--micro-batch-size`. The optimizer still sees the same batch size, so the training does not change.
 
 **Choose `--epochs` before the start.** The learning-rate curve is computed from the total number of steps (`steps_per_epoch × epochs`). If you raise `--epochs` when resuming, the curve is recomputed for the new length and the learning rate jumps up again in the middle of the run.
 
@@ -204,6 +223,13 @@ DATA_DIR=<workspace>/data sbatch --time=48:00:00 --gres=gpu:8 --cpus-per-task=64
     slurmScript.sh --model gpt2-medium --dataset fineweb-edu --steps-per-epoch 17700 \
     --epochs 2 --lr 3e-4 --warmup-steps 700 --drop-rate 0.0 --micro-batch-size 16 \
     --num-workers 4 --checkpoint-every 1000 --run-name medium
+
+# JENSEN-GPT medium on Dolma, all 8 H100 of the gpu8 node, 48 hours (context 2048, so half the micro-batch;
+# dropout is already 0.0; take --steps-per-epoch from a counting test job, see above)
+DATA_DIR=<workspace>/data sbatch --time=48:00:00 --gres=gpu:8 --cpus-per-task=64 \
+    slurmScript.sh --model jensen-gpt-medium --dataset dolma --steps-per-epoch <counted> \
+    --epochs 2 --lr 3e-4 --warmup-steps 700 --micro-batch-size 8 \
+    --num-workers 4 --checkpoint-every 1000 --run-name jensen-medium
 
 # Several nodes: --nodes plus --gres per node (DACHS: 4 L40S nodes)
 DATA_DIR=<workspace>/data sbatch --partition=gpu1 --nodes=4 --gres=gpu:1 --mem=200G \
@@ -286,7 +312,7 @@ The dataset determines the **prompt format**. The format is stored in the checkp
 Notes:
 
 - Use **`--mask-prompt`** for conversations. The loss is then computed on the assistant answers of all turns only, not on the system and user messages.
-- Examples longer than the context length (1024 tokens, or `--max-length`) are cut: a long conversation keeps its first turns. Examples whose first answer starts only after that limit are dropped. The log shows how many.
+- Examples longer than the context length (1024 tokens for GPT-2, 2048 for JENSEN-GPT, or `--max-length`) are cut: a long conversation keeps its first turns. Examples whose first answer starts only after that limit are dropped. The log shows how many.
 - With `DATA_DIR` set, the copy from `download_data --finetune <name>` is read. If it is missing, the dataset is downloaded on the first run, which needs internet.
 - Every GPU process loads the whole dataset into memory. `smoltalk` needs several GB of RAM per process, so request enough memory (see [Selecting the resources](#4-selecting-the-resources)).
 - 5 % of the examples are held out for validation and 10 % for the test answers. `--seed` determines the split.
@@ -299,7 +325,7 @@ Notes:
 | `--base` | GPT-2 small weights in `weights/` | Starting model: a pre-training run name (its newest checkpoint), a checkpoint folder or a `.pth` file |
 | `--dataset` | `small` | See the table above |
 | `--mask-prompt` | off | Compute the loss on the answers only (response or assistant messages). Recommended for conversations |
-| `--max-length` | context length (1024) | Cut longer examples to this many tokens |
+| `--max-length` | the base model's context length (1024 or 2048) | Cut longer examples to this many tokens |
 | `--epochs` | 2 | Total number of epochs |
 | `--lr` | 5e-5 | Peak learning rate, about 10× lower than in pre-training, so the model keeps what it learned. With larger batches (≥ 128) up to ~1e-4 |
 | `--min-lr-ratio` | 0.1 | Cosine decay down to `lr * min_lr_ratio` |
@@ -364,7 +390,7 @@ At the start of every job, the program writes the full configuration of the run 
 | Group | Keys | Meaning |
 | --- | --- | --- |
 | Options | `lr`, `epochs`, `model`, `dataset`, `micro_batch_size`, … | Every command-line option with the value it had, defaults included |
-| Model | `model_config` | Architecture: `emb_dim`, `n_layers`, `n_heads`, `context_length`, `vocab_size`, `drop_rate`, `qkv_bias` |
+| Model | `model_config` | Architecture: `emb_dim`, `n_layers`, `n_heads`, `context_length`, `vocab_size`, `drop_rate`, `qkv_bias`; for JENSEN-GPT also `norm`, `ffn`, `pos_encoding`, `sliding_window`, `global_every`, `rope_theta` |
 | Derived values | `world_size`, `grad_accum_steps`, `steps_per_epoch`, `total_steps`, `effective_warmup_steps` | What the program computed from the options and the resources |
 | Pre-training only | `effective_batch_tokens`, `n_params` | Tokens per optimizer step, number of parameters |
 | Fine-tuning only | `base_weights`, `train_examples` | Starting model, number of training examples |
@@ -510,7 +536,7 @@ Fine-tuning works the same with `supreme_robot.finetune` instead of `supreme_rob
 
 | Befehl | Funktion |
 | --- | --- |
-| `python -m supreme_robot` (`supreme-robot`) | Pre-Training eines GPT-/Ergo-Modells auf WikiText-103, TinyStories, FineWeb-Edu oder Dolma |
+| `python -m supreme_robot` (`supreme-robot`) | Pre-Training eines GPT-2- oder JENSEN-GPT-Modells auf WikiText-103, TinyStories, FineWeb-Edu oder Dolma |
 | `python -m supreme_robot.finetune` (`supreme-robot-finetune`) | Fine-Tuning eines vortrainierten Modells auf Instruktionen (Alpaca-Format) oder Konversationen (Chat-Format) |
 | `python -m supreme_robot.chat` (`supreme-robot-chat`) | Interaktiver Chat mit einem trainierten Modell im Terminal |
 | `python -m supreme_robot.download_data <dir>` | Lädt die ausgewählten Datensätze und den Tokenizer für den Offline-Betrieb herunter |
@@ -546,7 +572,7 @@ uv run python -m supreme_robot.download_data <workspace>/data \
     --pretrain fineweb-edu --finetune smoltalk alpaca
 ```
 
-- Für `<workspace>/data` (und später für `CHECKPOINT_ROOT`) einen Workspace oder ein anderes Dateisystem verwenden, das **alle Knoten sehen**. FineWeb-Edu allein belegt ~28 GB, das Home-Verzeichnis ist dafür meist zu klein.
+- Für `<workspace>/data` (und später für `CHECKPOINT_ROOT`) einen Workspace oder ein anderes Dateisystem verwenden, das **alle Knoten sehen**. FineWeb-Edu allein belegt ~28 GB (Dolma ~16 GB), das Home-Verzeichnis ist dafür meist zu klein.
 - `download_data` kann jederzeit erneut aufgerufen werden, um weitere Datensätze hinzuzufügen. Bereits vorhandene Dateien werden übersprungen.
 - Ordnerstruktur: Pre-Training-Datensätze landen in `<data>/pretrain/<name>/`, Instruction-Datensätze in `<data>/instruct/`, der Tokenizer in `<data>/tiktoken/`.
 
@@ -581,12 +607,14 @@ Der Pre-Training-Datensatz wird mit `--dataset` gewählt:
 | `wikitext` (Standard) | [Salesforce/wikitext](https://huggingface.co/datasets/Salesforce/wikitext) (`wikitext-103-raw-v1`) | ~100M Tokens, ~300 MB | Eigener Validierungs-Split | Tests des Setups. Für mehr als GPT-2 small zu klein |
 | `tinystories` | [roneneldan/TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) | ~0,5B Tokens, ~1 GB | Eigener Validierungs-Split | Schnelle Experimente: einfache Kurzgeschichten, kleine Modelle schreiben schnell zusammenhängenden Text |
 | `fineweb-edu` | [HuggingFaceFW/fineweb-edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`sample-10BT`) | ~10B Tokens, ~28 GB | Die letzte der 14 Dateien wird zurückgehalten. Davon werden 10.000 Dokumente verwendet | Echtes Pre-Training, ab GPT-2 medium |
-| `dolma` | [allenai/dolma](https://huggingface.co/datasets/allenai/dolma) (`v1_6-sample`) | ~10B Tokens, ~16,4 GB | Der letzte `.json.gz`-Shard wird zurückgehalten. Davon werden 10.000 Dokumente verwendet | Echtes Pre-Training auf gemischten Daten (Web, Wikipedia, Bücher, Code, Paper) |
+| `dolma` | [allenai/dolma](https://huggingface.co/datasets/allenai/dolma) (`v1_6-sample`) | ~8–10B Tokens, ~16,4 GB | Der letzte `.json.gz`-Shard wird zurückgehalten. Davon werden 10.000 Dokumente verwendet | Echtes Pre-Training auf gemischten Daten (Web, Wikipedia, Bücher, Code, Paper) |
 
 - Ist `DATA_DIR` gesetzt, wird die lokale Kopie gelesen. Sie muss mit `download_data --pretrain <name>` heruntergeladen worden sein. Ohne `DATA_DIR` wird der Datensatz vom Hugging Face Hub (bzw. `olmo-data.org` bei Dolma) gestreamt.
 - Faustregel für die Datenmenge: etwa 20 Trainings-Tokens pro Modellparameter (GPT-2 medium: ~7B Tokens), mehr ist besser.
-- **FineWeb-Edu / Dolma**: Vor dem Training zählt das Programm die Optimizer-Schritte einer Epoche, indem es den ganzen Datensatz einmal tokenisiert. Bei 10B Tokens dauert das Stunden. Mit `--steps-per-epoch 17700` für FineWeb-Edu (bzw. ~19000 für Dolma; ≈ Trainings-Tokens / 524.288 beim Standardwert von `--total-batch-tokens`) lässt sich das überspringen. Der Wert bestimmt nur den Lernraten-Verlauf: Die Epoche endet trotzdem erst, wenn die Daten aufgebraucht sind.
-- Ein weiterer Datensatz (Parquet- oder JSONL-Dateien mit einer `text`-Spalte) wird als Eintrag in `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py) ergänzt.
+- **FineWeb-Edu / Dolma: Zähldurchlauf überspringen.** Vor dem Training zählt das Programm die Optimizer-Schritte einer Epoche, indem es den ganzen Datensatz einmal tokenisiert. Bei 10B Tokens dauert das Stunden. `--steps-per-epoch` überspringt das (≈ Trainings-Tokens / 524.288 beim Standardwert von `--total-batch-tokens`). Der Wert bestimmt nur den Lernraten-Verlauf: Die Epoche endet trotzdem erst, wenn die Daten aufgebraucht sind.
+  - FineWeb-Edu: `--steps-per-epoch 17700`.
+  - Dolma: zwischen ~15000 und ~19000, weil die genaue Größe nicht veröffentlicht ist. Einmal in einem kurzen Testjob zählen lassen (das Log zeigt `… optimizer steps per epoch`) und diesen Wert verwenden.
+- Ein weiterer Datensatz (Parquet- oder JSONL-Dateien mit einer `text`-Spalte, in einem Hugging-Face-Repo oder wie bei Dolma in einer URL-Datei `url_list` aufgelistet) wird als Eintrag in `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py) ergänzt.
 
 #### 2. Modellkonfiguration wählen
 
@@ -598,12 +626,29 @@ Modellgröße und Attention-Architektur werden mit `--model` gewählt:
 | `gpt2-medium` | ~406M | 1024 | 24 | 16 | 1024 | Gelerntes `pos_emb`, voll kausal |
 | `gpt2-large` | ~838M | 1280 | 36 | 20 | 1024 | Gelerntes `pos_emb`, voll kausal |
 | `gpt2-xl` | ~1,6B | 1600 | 48 | 25 | 1024 | Gelerntes `pos_emb`, voll kausal |
-| `ergo-small` | ~162M | 768 | 12 | 12 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, QK-RMSNorm |
-| `ergo-medium` | ~405M | 1024 | 24 | 16 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, QK-RMSNorm |
-| `ergo-large` | ~837M | 1280 | 36 | 20 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, QK-RMSNorm |
-| `ergo-xl` | ~1,6B | 1600 | 48 | 25 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, QK-RMSNorm |
+| `jensen-gpt-small` | ~162M | 768 | 12 | 12 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, RMSNorm (inkl. QK-Norm), ReLU²-FFN |
+| `jensen-gpt-medium` | ~405M | 1024 | 24 | 16 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, RMSNorm (inkl. QK-Norm), ReLU²-FFN |
+| `jensen-gpt-large` | ~837M | 1280 | 36 | 20 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, RMSNorm (inkl. QK-Norm), ReLU²-FFN |
+| `jensen-gpt-xl` | ~1,6B | 1600 | 48 | 25 | 2048 | 3:1 SWA-512 RoPE / globales NoPE, RMSNorm (inkl. QK-Norm), ReLU²-FFN |
 
-Alle Presets nutzen den GPT-2-Tokenizer (Vokabular 50257). Die `ergo-*`-Presets verwenden Amazon Ergos 3:1-Hybrid-Attention (drei 512-Token-Sliding-Window-Layer mit On-Demand-FP32-RoPE, gefolgt von einem globalen NoPE-Layer, mit Per-Head-Q/K-RMSNorm in jedem Layer und ohne gelerntes Position-Embedding); sie müssen von Grund auf vortrainiert werden (GPT-2-Gewichte passen nicht). `--drop-rate` überschreibt das Dropout (Standard 0,1). Für Pre-Training auf vielen Daten (1–2 Epochen FineWeb-Edu oder Dolma) ist `--drop-rate 0.0` besser: Dropout bremst dann nur das Lernen. Eine neue Größe wird als Eintrag in `MODEL_CONFIGS` in [src/supreme_robot/config.py](src/supreme_robot/config.py) ergänzt.
+Alle Presets nutzen den GPT-2-Tokenizer (Vokabular 50257). Eine neue Größe wird als Eintrag in `MODEL_CONFIGS` in [src/supreme_robot/config.py](src/supreme_robot/config.py) ergänzt.
+
+**GPT-2 und JENSEN-GPT im Vergleich.** Die `jensen-gpt-*`-Presets behalten den Aufbau von GPT-2, ändern aber einige Teile nach dem Vorbild der Architektur von Amazon Ergo:
+
+| Teil | `gpt2-*` | `jensen-gpt-*` |
+| --- | --- | --- |
+| Attention | Jeder Layer sieht alle vorherigen Tokens | 3 von 4 Layern sind *lokal*: Jedes Token sieht nur die letzten 512 Tokens (Sliding Window, SWA). Jeder 4. Layer ist *global* und sieht alle vorherigen Tokens |
+| Positionsinformation | Gelerntes Position-Embedding (`pos_emb`), einmal am Eingang addiert | Lokale Layer: Rotary Position Encoding (RoPE, in FP32 berechnet). Globale Layer: keine (NoPE) |
+| Normalisierung | LayerNorm | RMSNorm, dazu RMSNorm auf Queries und Keys jedes Heads (QK-Norm) |
+| Feed-Forward-Netz | GELU | ReLU², also relu(x)² |
+| Kontextlänge | 1024 | 2048 |
+| Dropout (Standard) | 0,1 | 0,0 |
+
+JENSEN-GPT-Modelle müssen von Grund auf vortrainiert werden: Die GPT-2-Gewichte in `weights/` passen nicht.
+
+**Geschwindigkeit.** Die globalen Layer nutzen FlashAttention (PyTorch SDPA). Die lokalen Layer nutzen FlexAttention, das die Teile der Attention-Matrix außerhalb des Fensters überspringt. FlexAttention läuft nur mit `torch.compile` auf CUDA und ohne Dropout. Sonst (`--no-compile`, CPU oder Dropout > 0 im Training) fallen die lokalen Layer auf SDPA mit Maske zurück: gleiches Ergebnis, aber langsamer, weil die volle Attention-Matrix berechnet wird.
+
+**Dropout.** `--drop-rate` überschreibt den Wert des Presets. Für Pre-Training auf vielen Daten (1–2 Epochen FineWeb-Edu oder Dolma) ist `--drop-rate 0.0` auch bei GPT-2 besser: Dropout bremst dann nur das Lernen.
 
 #### 3. Trainingskonfiguration wählen
 
@@ -631,7 +676,7 @@ Run-Optionen:
 | `--stop-margin` | 600 | Sekunden vor Jobende, zu denen gespeichert und gestoppt wird |
 | `--wandb-project` | `supreme-robot-torch` | Weights-&-Biases-Projekt |
 
-**Effektive Batchgröße:** Die Zahl der Gradient-Accumulation-Schritte ergibt sich aus `total_batch_tokens / (micro_batch_size × 1024 × Anzahl GPUs)`. Beispiel: GPT-2 medium mit `--micro-batch-size 16` auf 8 GPUs → 524.288 / (16 × 1024 × 8) = 4 Micro-Batches pro Optimizer-Schritt. Reicht der GPU-Speicher nicht, `--micro-batch-size` verringern. Der Optimizer sieht weiterhin dieselbe Batchgröße, das Training ändert sich also nicht.
+**Effektive Batchgröße:** Die Zahl der Gradient-Accumulation-Schritte ergibt sich aus `total_batch_tokens / (micro_batch_size × context_length × Anzahl GPUs)`, mit `context_length` 1024 bei `gpt2-*` und 2048 bei `jensen-gpt-*`. Beispiel: GPT-2 medium mit `--micro-batch-size 16` auf 8 GPUs → 524.288 / (16 × 1024 × 8) = 4 Micro-Batches pro Optimizer-Schritt. Eine JENSEN-GPT-Sequenz ist doppelt so lang, `--micro-batch-size 8` ergibt also gleich viele Tokens pro Micro-Batch und ebenfalls 4 Micro-Batches. Reicht der GPU-Speicher nicht, `--micro-batch-size` verringern. Der Optimizer sieht weiterhin dieselbe Batchgröße, das Training ändert sich also nicht.
 
 **`--epochs` vor dem Start festlegen.** Die Lernraten-Kurve wird aus der Gesamtzahl der Schritte berechnet (`steps_per_epoch × epochs`). Wird `--epochs` beim Fortsetzen erhöht, wird die Kurve für die neue Länge neu berechnet, und die Lernrate springt mitten im Run wieder nach oben.
 
@@ -689,6 +734,13 @@ DATA_DIR=<workspace>/data sbatch --time=48:00:00 --gres=gpu:8 --cpus-per-task=64
     slurmScript.sh --model gpt2-medium --dataset fineweb-edu --steps-per-epoch 17700 \
     --epochs 2 --lr 3e-4 --warmup-steps 700 --drop-rate 0.0 --micro-batch-size 16 \
     --num-workers 4 --checkpoint-every 1000 --run-name medium
+
+# JENSEN-GPT medium auf Dolma, alle 8 H100 des gpu8-Knotens, 48 Stunden (Kontext 2048, daher halber Micro-Batch;
+# Dropout ist schon 0.0; --steps-per-epoch aus einem Zähl-Testjob übernehmen, siehe oben)
+DATA_DIR=<workspace>/data sbatch --time=48:00:00 --gres=gpu:8 --cpus-per-task=64 \
+    slurmScript.sh --model jensen-gpt-medium --dataset dolma --steps-per-epoch <gezählt> \
+    --epochs 2 --lr 3e-4 --warmup-steps 700 --micro-batch-size 8 \
+    --num-workers 4 --checkpoint-every 1000 --run-name jensen-medium
 
 # Mehrere Knoten: --nodes plus --gres pro Knoten (DACHS: 4 L40S-Knoten)
 DATA_DIR=<workspace>/data sbatch --partition=gpu1 --nodes=4 --gres=gpu:1 --mem=200G \
@@ -773,7 +825,7 @@ Der Datensatz bestimmt das **Prompt-Format**. Es wird im Checkpoint gespeichert,
 Hinweise:
 
 - Für Konversationen **`--mask-prompt`** verwenden. Der Loss wird dann nur auf den Antworten des Assistenten aus allen Runden berechnet, nicht auf System- und Nutzer-Nachrichten.
-- Beispiele, die länger als die Kontextlänge (1024 Tokens, bzw. `--max-length`) sind, werden abgeschnitten: Eine lange Konversation behält ihre ersten Runden. Beispiele, deren erste Antwort erst danach beginnt, werden verworfen. Wie viele es sind, steht im Log.
+- Beispiele, die länger als die Kontextlänge (1024 Tokens bei GPT-2, 2048 bei JENSEN-GPT, bzw. `--max-length`) sind, werden abgeschnitten: Eine lange Konversation behält ihre ersten Runden. Beispiele, deren erste Antwort erst danach beginnt, werden verworfen. Wie viele es sind, steht im Log.
 - Ist `DATA_DIR` gesetzt, wird die Kopie aus `download_data --finetune <name>` gelesen. Fehlt sie, wird der Datensatz beim ersten Lauf heruntergeladen, was Internet erfordert.
 - Jeder GPU-Prozess lädt den ganzen Datensatz in den Arbeitsspeicher. `smoltalk` braucht mehrere GB RAM pro Prozess, also genug Speicher anfordern (siehe [Ressourcen wählen](#4-ressourcen-wählen)).
 - 5 % der Beispiele werden für die Validierung und 10 % für die Testantworten zurückgehalten. `--seed` bestimmt die Aufteilung.
@@ -786,7 +838,7 @@ Hinweise:
 | `--base` | GPT-2-small-Gewichte in `weights/` | Ausgangsmodell: Name eines Pre-Training-Runs (dessen neuester Checkpoint), ein Checkpoint-Ordner oder eine `.pth`-Datei |
 | `--dataset` | `small` | Siehe Tabelle oben |
 | `--mask-prompt` | aus | Loss nur auf den Antworten berechnen (Response bzw. Assistenten-Nachrichten). Für Konversationen empfohlen |
-| `--max-length` | Kontextlänge (1024) | Längere Beispiele auf so viele Tokens kürzen |
+| `--max-length` | Kontextlänge des Basismodells (1024 bzw. 2048) | Längere Beispiele auf so viele Tokens kürzen |
 | `--epochs` | 2 | Gesamtzahl der Epochen |
 | `--lr` | 5e-5 | Maximale Lernrate, etwa 10× kleiner als im Pre-Training, damit das Modell Gelerntes behält. Bei größeren Batches (≥ 128) bis ~1e-4 |
 | `--min-lr-ratio` | 0.1 | Cosine-Decay bis `lr * min_lr_ratio` |
@@ -851,7 +903,7 @@ Zu Beginn jedes Jobs schreibt das Programm die vollständige Konfiguration des R
 | Gruppe | Schlüssel | Bedeutung |
 | --- | --- | --- |
 | Optionen | `lr`, `epochs`, `model`, `dataset`, `micro_batch_size`, … | Jede Kommandozeilen-Option mit ihrem Wert, auch die Standardwerte |
-| Modell | `model_config` | Architektur: `emb_dim`, `n_layers`, `n_heads`, `context_length`, `vocab_size`, `drop_rate`, `qkv_bias` |
+| Modell | `model_config` | Architektur: `emb_dim`, `n_layers`, `n_heads`, `context_length`, `vocab_size`, `drop_rate`, `qkv_bias`; bei JENSEN-GPT zusätzlich `norm`, `ffn`, `pos_encoding`, `sliding_window`, `global_every`, `rope_theta` |
 | Abgeleitete Werte | `world_size`, `grad_accum_steps`, `steps_per_epoch`, `total_steps`, `effective_warmup_steps` | Was das Programm aus den Optionen und Ressourcen berechnet hat |
 | Nur Pre-Training | `effective_batch_tokens`, `n_params` | Tokens pro Optimizer-Schritt, Anzahl Parameter |
 | Nur Fine-Tuning | `base_weights`, `train_examples` | Ausgangsmodell, Anzahl Trainingsbeispiele |
