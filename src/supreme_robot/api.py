@@ -126,7 +126,7 @@ class Generator:
     time (the lock); others wait."""
 
     def __init__(self, model, model_config, tokenizer, mode, model_name,
-                 default_max_tokens=200, default_top_k=50, system=None):
+                 default_max_tokens=200, default_top_k: int | None = 50, system=None):
         self.model, self.model_config, self.tokenizer = model, model_config, tokenizer
         self.mode, self.model_name = mode, model_name
         self.default_max_tokens, self.default_top_k = default_max_tokens, default_top_k

@@ -357,7 +357,8 @@ class TestJensenGptRopeNope(unittest.TestCase):
         self.assertLess(losses[-1], losses[0] * 0.25)
 
     def test_dolma_local_jsonl_loader_and_download(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        # ignore_cleanup_errors: on Windows, streamed files may still be open
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             tmp_path = Path(tmp)
             src_dir = tmp_path / "remote_shards"
             src_dir.mkdir()

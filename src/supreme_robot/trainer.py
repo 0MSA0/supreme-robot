@@ -101,6 +101,30 @@ def evaluate(model, loader, device, amp_enabled, distributed):
     return totals[0].item() / n_tokens, totals[1].item() / n_tokens
 
 
+def validation_metrics(model, val_loader, device, amp_enabled, distributed):
+    """wandb metrics of the validation: val/loss, val/perplexity and
+    val/accuracy. val_loader may also be a dict {part: loader} (a dataset
+    mix): then each part gets its own val/<part>/... metrics, and val/... is
+    the mean over the parts."""
+    loaders = val_loader if isinstance(val_loader, dict) else {"": val_loader}
+    metrics = {}
+    losses, accuracies = [], []
+    for part, loader in loaders.items():
+        loss, accuracy = evaluate(model, loader, device, amp_enabled, distributed)
+        losses.append(loss)
+        accuracies.append(accuracy)
+        if part:
+            metrics.update(_val_metrics(f"val/{part}/", loss, accuracy))
+    metrics.update(_val_metrics("val/", sum(losses) / len(losses),
+                                sum(accuracies) / len(accuracies)))
+    return metrics
+
+
+def _val_metrics(prefix, loss, accuracy):
+    return {f"{prefix}loss": loss, f"{prefix}perplexity": math.exp(min(loss, 20)),
+            f"{prefix}accuracy": accuracy}
+
+
 def _any_rank(flag, device, distributed):
     """True on every rank if flag is True on at least one rank."""
     if not distributed:
@@ -398,18 +422,14 @@ def train_model(
             optimizer.zero_grad(set_to_none=True)
 
             if val_loader is not None:
-                val_loss, val_accuracy = evaluate(
-                    model, val_loader, device, amp_enabled, distributed
-                )
+                metrics = validation_metrics(model, val_loader, device, amp_enabled, distributed)
                 if is_main:
-                    print(f"Epoch {epoch}: val loss {val_loss:.4f}, "
-                          f"perplexity {math.exp(min(val_loss, 20)):.2f}")
-                run.log({
-                    "val/loss": val_loss,
-                    "val/perplexity": math.exp(min(val_loss, 20)),
-                    "val/accuracy": val_accuracy,
-                    "epoch": epoch,
-                }, step=global_step)
+                    for prefix in sorted(k[:-len("loss")] for k in metrics if k.endswith("/loss")):
+                        loss = metrics[prefix + "loss"]
+                        part = prefix[len("val/"):-1]
+                        print(f"Epoch {epoch}: val loss{' ' + part if part else ''} "
+                              f"{loss:.4f}, perplexity {math.exp(min(loss, 20)):.2f}")
+                run.log({**metrics, "epoch": epoch}, step=global_step)
 
             # Nobody starts the next epoch before the checkpoint is written
             save(epoch, steps_in_epoch, epoch_complete=True)

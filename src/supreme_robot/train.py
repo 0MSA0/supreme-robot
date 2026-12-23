@@ -14,8 +14,10 @@ from .generate import test_text
 from .gpt_model import SupremeGPTModel
 from .streaming_data_loader import (
     create_streaming_dataloader,
+    dataset_parts,
     get_tokenizer,
     load_text_stream,
+    mix_shares,
 )
 from .trainer import (
     count_steps_per_epoch,
@@ -52,9 +54,15 @@ def main(argv=None):
     tokenizer = get_tokenizer()
     assert tokenizer.n_vocab == model_config["vocab_size"]
 
-    def make_loader(split, num_workers):
+    parts = dataset_parts(args.dataset)
+    if len(parts) > 1:
+        shares, counts = mix_shares(parts, log)
+        log("Mix: " + ", ".join(f"{p} {n:,} documents ({s:.0%})"
+                                for p, n, s in zip(parts, counts, shares)))
+
+    def make_loader(split, dataset, num_workers):
         return create_streaming_dataloader(
-            hf_stream=load_text_stream(split, args.dataset),
+            hf_stream=load_text_stream(split, dataset, seed=args.shuffle_seed, log=log),
             tokenizer=tokenizer,
             batch_size=args.micro_batch_size,
             max_length=context_length,
@@ -67,8 +75,11 @@ def main(argv=None):
             buffer_size=args.shuffle_buffer_size,
         )
 
-    train_loader = make_loader("train", num_workers=args.num_workers)
-    val_loader = make_loader("validation", num_workers=1)
+    train_loader = make_loader("train", args.dataset, num_workers=args.num_workers)
+    # A mix is validated on each part separately (val/<part>/loss), so the
+    # values stay comparable with runs on a single dataset
+    val_loader = (make_loader("validation", args.dataset, num_workers=1) if len(parts) == 1
+                  else {p: make_loader("validation", p, num_workers=1) for p in parts})
 
     # 4. LR schedule: needs the total number of optimizer steps
     steps_per_epoch = (

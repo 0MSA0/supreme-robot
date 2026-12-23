@@ -4,7 +4,7 @@ import argparse
 import os
 from pathlib import Path
 
-from .streaming_data_loader import DEFAULT_PRETRAIN_DATASET, PRETRAIN_DATASETS
+from .streaming_data_loader import DEFAULT_PRETRAIN_DATASET, PRETRAIN_DATASETS, dataset_parts
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -61,6 +61,15 @@ def default_run_name():
     return os.environ.get("SLURM_JOB_ID") or "local"
 
 
+def dataset_name(name):
+    """argparse type of --dataset: one dataset or a mix ("a+b")."""
+    try:
+        dataset_parts(name)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return name
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog="supreme_robot",
@@ -107,9 +116,11 @@ def parse_args(argv=None):
     train.add_argument("--no-compile", action="store_true", help="disable torch.compile")
 
     data = p.add_argument_group("data")
-    data.add_argument("--dataset", choices=PRETRAIN_DATASETS, default=DEFAULT_PRETRAIN_DATASET,
-                      help="pre-training dataset (local copy from DATA_DIR, else "
-                           "streamed from the Hugging Face Hub)")
+    data.add_argument("--dataset", type=dataset_name, default=DEFAULT_PRETRAIN_DATASET,
+                      help=f"pre-training dataset: {', '.join(PRETRAIN_DATASETS)} (local "
+                           "copy from DATA_DIR, else streamed from the Hugging Face Hub); "
+                           "or a mix like fineweb-edu+dolma, read document by document "
+                           "in proportion to the parts' sizes (needs DATA_DIR)")
     data.add_argument("--num-workers", type=int, default=2, help="DataLoader workers")
     data.add_argument("--shuffle-seed", type=int, default=69420)
     data.add_argument("--shuffle-buffer-size", type=int, default=10000)

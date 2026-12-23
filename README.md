@@ -26,7 +26,7 @@ A GPT-style large language model built from scratch in PyTorch, for educational 
 
 | Command | What it does |
 | --- | --- |
-| `python -m supreme_robot` (`supreme-robot`) | Pre-trains a GPT-2 or JENSEN-GPT model on WikiText-103, TinyStories, FineWeb-Edu or Dolma |
+| `python -m supreme_robot` (`supreme-robot`) | Pre-trains a GPT-2 or JENSEN-GPT model on WikiText-103, TinyStories, FineWeb-Edu, Dolma or a mix of them |
 | `python -m supreme_robot.finetune` (`supreme-robot-finetune`) | Fine-tunes a pre-trained model on instructions (Alpaca format) or conversations (chat format) |
 | `python -m supreme_robot.chat` (`supreme-robot-chat`) | Interactive chat with a trained model in the terminal |
 | `python -m supreme_robot.api` (`supreme-robot-api`) | Serves a trained model over an OpenAI-compatible REST API |
@@ -58,7 +58,8 @@ uv run wandb login                                    # Weights & Biases API key
 # Datasets and GPT-2 tokenizer (default: wikitext + the instruction sets small and alpaca)
 uv run python -m supreme_robot.download_data <workspace>/data
 
-# Choose the datasets yourself ("all" = every dataset, the option without a name = none)
+# Choose the datasets yourself ("all" = every dataset, the option without a name = none,
+# a mix like fineweb-edu+dolma = both parts)
 uv run python -m supreme_robot.download_data <workspace>/data \
     --pretrain fineweb-edu --finetune smoltalk alpaca
 ```
@@ -105,6 +106,11 @@ Choose the pre-training dataset with `--dataset`:
 - **FineWeb-Edu / Dolma: skip the counting pass.** Before training, the program counts the optimizer steps of one epoch by tokenizing the whole dataset once. For 10B tokens this takes hours. `--steps-per-epoch` skips it (≈ training tokens / 524,288 with the default `--total-batch-tokens`). The value only shapes the learning-rate schedule: the epoch still ends when the data runs out.
   - FineWeb-Edu: `--steps-per-epoch 17700`.
   - Dolma: between ~15000 and ~19000, because its exact size is not published. Let a short test job count it once (the log prints `… optimizer steps per epoch`) and use that number.
+- **Mixing datasets:** join the names with `+`, e.g. `--dataset fineweb-edu+dolma`. Useful when one dataset is too small for the model: instead of repeating the same data over many epochs, the model sees more different text.
+  - How it works: the documents of the datasets are interleaved at random, in proportion to their sizes. Every document is read exactly once per epoch, so one epoch of `fineweb-edu+dolma` contains both datasets in full (~18–20B tokens).
+  - Preparation: download with `download_data --pretrain fineweb-edu+dolma` and set `DATA_DIR` (mixes can't be streamed from the Hub). The download also counts the documents of each dataset once, which the shares are computed from (Dolma: a few minutes; saved in `doc_counts.json` next to the data). The training log shows the shares (`Mix: …`).
+  - `--steps-per-epoch`: about the sum of the parts (FineWeb-Edu 17700 + the counted Dolma value). For the exact number, let a test job count it once.
+  - Validation: each dataset separately (`val/fineweb-edu/loss`, `val/dolma/loss`), and `val/loss` is the mean of both. `val/fineweb-edu/loss` can be compared directly with runs on FineWeb-Edu alone.
 - To add another dataset (Parquet or JSONL files with a `text` column, in a Hugging Face repo or, like Dolma, listed in a URL file `url_list`), add an entry to `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py).
 
 #### 2. Selecting the model configuration
@@ -259,7 +265,7 @@ Before a long run, submit a short test job (e.g. `--time=00:30:00`) with the sam
 
 - `squeue -u $USER` shows your jobs, `tail -f logs/gpt2-train-<job id>.out` the output.
 - After the time limit, a requeued job is `PENDING` again under the same job ID, and its next start appends to the same log (`Job <id> (start 2): …`).
-- In Weights & Biases: `train/loss`, `train/learning_rate` and `train/grad_norm` every 10 steps, `val/loss` and `val/perplexity` after each epoch.
+- In Weights & Biases: `train/loss`, `train/learning_rate` and `train/grad_norm` every 10 steps, `val/loss` and `val/perplexity` after each epoch (for a dataset mix also per part, e.g. `val/dolma/loss`).
 - After the last epoch of pre-training or fine-tuning (not after a stop for the time limit) the log shows a `TEXT SAMPLE` block (after fine-tuning, below the test answers) as a quick check: the header names the checkpoint used, then an untrained model (random weights, for comparison) and the trained model continue the prompt "Hello I am". The generated text stands between `>>>` and `<<<`. Sampling is random, so the text differs every time.
 
 ### Instruction fine-tuning
@@ -583,7 +589,7 @@ Fine-tuning works the same with `supreme_robot.finetune` instead of `supreme_rob
 
 | Befehl | Funktion |
 | --- | --- |
-| `python -m supreme_robot` (`supreme-robot`) | Pre-Training eines GPT-2- oder JENSEN-GPT-Modells auf WikiText-103, TinyStories, FineWeb-Edu oder Dolma |
+| `python -m supreme_robot` (`supreme-robot`) | Pre-Training eines GPT-2- oder JENSEN-GPT-Modells auf WikiText-103, TinyStories, FineWeb-Edu, Dolma oder einer Mischung daraus |
 | `python -m supreme_robot.finetune` (`supreme-robot-finetune`) | Fine-Tuning eines vortrainierten Modells auf Instruktionen (Alpaca-Format) oder Konversationen (Chat-Format) |
 | `python -m supreme_robot.chat` (`supreme-robot-chat`) | Interaktiver Chat mit einem trainierten Modell im Terminal |
 | `python -m supreme_robot.api` (`supreme-robot-api`) | Stellt ein trainiertes Modell über eine OpenAI-kompatible REST-API bereit |
@@ -615,7 +621,8 @@ uv run wandb login                                    # Weights-&-Biases-API-Key
 # Datensätze und GPT-2-Tokenizer (Standard: wikitext + die Instruction-Sets small und alpaca)
 uv run python -m supreme_robot.download_data <workspace>/data
 
-# Datensätze selbst auswählen ("all" = alle Datensätze, die Option ohne Namen = keine)
+# Datensätze selbst auswählen ("all" = alle Datensätze, die Option ohne Namen = keine,
+# eine Mischung wie fineweb-edu+dolma = beide Teile)
 uv run python -m supreme_robot.download_data <workspace>/data \
     --pretrain fineweb-edu --finetune smoltalk alpaca
 ```
@@ -662,6 +669,11 @@ Der Pre-Training-Datensatz wird mit `--dataset` gewählt:
 - **FineWeb-Edu / Dolma: Zähldurchlauf überspringen.** Vor dem Training zählt das Programm die Optimizer-Schritte einer Epoche, indem es den ganzen Datensatz einmal tokenisiert. Bei 10B Tokens dauert das Stunden. `--steps-per-epoch` überspringt das (≈ Trainings-Tokens / 524.288 beim Standardwert von `--total-batch-tokens`). Der Wert bestimmt nur den Lernraten-Verlauf: Die Epoche endet trotzdem erst, wenn die Daten aufgebraucht sind.
   - FineWeb-Edu: `--steps-per-epoch 17700`.
   - Dolma: zwischen ~15000 und ~19000, weil die genaue Größe nicht veröffentlicht ist. Einmal in einem kurzen Testjob zählen lassen (das Log zeigt `… optimizer steps per epoch`) und diesen Wert verwenden.
+- **Datensätze mischen:** die Namen mit `+` verbinden, z. B. `--dataset fineweb-edu+dolma`. Sinnvoll, wenn ein Datensatz für das Modell zu klein ist: Statt dieselben Daten über viele Epochen zu wiederholen, sieht das Modell mehr verschiedenen Text.
+  - Funktionsweise: Die Dokumente der Datensätze werden zufällig verzahnt, im Verhältnis ihrer Größe. Jedes Dokument wird pro Epoche genau einmal gelesen. Eine Epoche von `fineweb-edu+dolma` enthält also beide Datensätze vollständig (~18–20 Mrd. Tokens).
+  - Vorbereitung: mit `download_data --pretrain fineweb-edu+dolma` herunterladen und `DATA_DIR` setzen (Mischungen lassen sich nicht vom Hub streamen). Der Download zählt außerdem einmal die Dokumente jedes Datensatzes, daraus werden die Anteile berechnet (Dolma: einige Minuten; gespeichert in `doc_counts.json` bei den Daten). Das Trainings-Log zeigt die Anteile (`Mix: …`).
+  - `--steps-per-epoch`: etwa die Summe der Teile (FineWeb-Edu 17700 + der gezählte Dolma-Wert). Für den genauen Wert einmal in einem Testjob zählen lassen.
+  - Validierung: jeder Datensatz getrennt (`val/fineweb-edu/loss`, `val/dolma/loss`), `val/loss` ist der Mittelwert beider. `val/fineweb-edu/loss` ist direkt mit Runs nur auf FineWeb-Edu vergleichbar.
 - Ein weiterer Datensatz (Parquet- oder JSONL-Dateien mit einer `text`-Spalte, in einem Hugging-Face-Repo oder wie bei Dolma in einer URL-Datei `url_list` aufgelistet) wird als Eintrag in `PRETRAIN_DATASETS` in [src/supreme_robot/streaming_data_loader.py](src/supreme_robot/streaming_data_loader.py) ergänzt.
 
 #### 2. Modellkonfiguration wählen
@@ -816,7 +828,7 @@ Vor einem langen Run einen kurzen Testjob (z. B. `--time=00:30:00`) mit denselbe
 
 - `squeue -u $USER` zeigt die eigenen Jobs, `tail -f logs/gpt2-train-<job id>.out` die Ausgabe.
 - Nach dem Zeitlimit steht ein neu eingereihter Job unter derselben Job-ID wieder auf `PENDING`, und sein nächster Start schreibt weiter in dasselbe Log (`Job <id> (start 2): …`).
-- In Weights & Biases: `train/loss`, `train/learning_rate` und `train/grad_norm` alle 10 Schritte, `val/loss` und `val/perplexity` nach jeder Epoche.
+- In Weights & Biases: `train/loss`, `train/learning_rate` und `train/grad_norm` alle 10 Schritte, `val/loss` und `val/perplexity` nach jeder Epoche (bei einer Datensatz-Mischung auch je Teil, z. B. `val/dolma/loss`).
 - Nach der letzten Epoche von Pre-Training oder Fine-Tuning (nicht nach einem Stopp wegen des Zeitlimits) zeigt das Log einen Block `TEXT SAMPLE` (nach dem Fine-Tuning unter den Testantworten) als schnellen Check: Der Kopf nennt den verwendeten Checkpoint, dann setzen ein untrainiertes Modell (Zufallsgewichte, zum Vergleich) und das trainierte Modell den Prompt „Hello I am“ fort. Der erzeugte Text steht zwischen `>>>` und `<<<`. Das Sampling ist zufällig, der Text ist also jedes Mal anders.
 
 <a id="instruction-fine-tuning-1"></a>
