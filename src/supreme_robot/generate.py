@@ -132,22 +132,25 @@ def generate(model, idx, max_new_tokens, context_size, top_k=None):
 
 
 @torch.no_grad()
-def stream_tokens(model, idx, max_new_tokens, context_size, top_k=None, temperature=1.0):
+def stream_tokens(model, idx, max_new_tokens, context_size, top_k=None, temperature=1.0,
+                  top_p=None):
     """Like generate, but yields each new token id as soon as it is sampled.
     temperature <= 0 means greedy."""
     idx = idx.to(next(model.parameters()).device)
 
     for _ in range(max_new_tokens):
         logits = model(idx[:, -context_size:])[:, -1, :]
-        idx_next = sample_next_token(logits, top_k, temperature)
+        idx_next = sample_next_token(logits, top_k, temperature, top_p)
         idx = torch.cat((idx, idx_next), dim=1)
         yield idx_next.item()
 
 
-def sample_next_token(logits, top_k=None, temperature=1.0):
+def sample_next_token(logits, top_k=None, temperature=1.0, top_p=None):
     """Next token per row of logits (batch, vocab): the most likely one if
     temperature <= 0, else sampled from the top_k most likely ones (all if
-    top_k is None) after dividing the logits by temperature."""
+    top_k is None) after dividing the logits by temperature. top_p < 1 keeps
+    only the most likely tokens whose probabilities add up to top_p
+    (nucleus sampling)."""
     if temperature <= 0:
         return logits.argmax(dim=-1, keepdim=True)
 
@@ -155,6 +158,13 @@ def sample_next_token(logits, top_k=None, temperature=1.0):
     if top_k is not None:
         min_val = torch.topk(logits, top_k, dim=-1).values[:, [-1]]
         logits = logits.masked_fill(logits < min_val, float("-inf"))
+    if top_p is not None and top_p < 1.0:
+        sorted_logits, order = torch.sort(logits, dim=-1, descending=True)
+        sorted_probs = torch.softmax(sorted_logits, dim=-1)
+        # Drop a token if the more likely ones already reach top_p (the most
+        # likely token is always kept)
+        drop = sorted_probs.cumsum(dim=-1) - sorted_probs >= top_p
+        logits = logits.masked_fill(drop.scatter(-1, order, drop), float("-inf"))
     return torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1)
 
 

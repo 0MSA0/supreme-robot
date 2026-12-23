@@ -18,8 +18,9 @@ A GPT-style large language model built from scratch in PyTorch, for educational 
 4. [Instruction fine-tuning](#instruction-fine-tuning)
 5. [Run folders: checkpoints, resuming, configuration](#run-folders-checkpoints-resuming-configuration)
 6. [Chatting with the model (CLI)](#chatting-with-the-model-cli)
-7. [Training locally](#training-locally)
-8. [Environment variables](#environment-variables)
+7. [REST API (OpenAI-compatible)](#rest-api-openai-compatible)
+8. [Training locally](#training-locally)
+9. [Environment variables](#environment-variables)
 
 ### Overview
 
@@ -28,6 +29,7 @@ A GPT-style large language model built from scratch in PyTorch, for educational 
 | `python -m supreme_robot` (`supreme-robot`) | Pre-trains a GPT-2 or JENSEN-GPT model on WikiText-103, TinyStories, FineWeb-Edu or Dolma |
 | `python -m supreme_robot.finetune` (`supreme-robot-finetune`) | Fine-tunes a pre-trained model on instructions (Alpaca format) or conversations (chat format) |
 | `python -m supreme_robot.chat` (`supreme-robot-chat`) | Interactive chat with a trained model in the terminal |
+| `python -m supreme_robot.api` (`supreme-robot-api`) | Serves a trained model over an OpenAI-compatible REST API |
 | `python -m supreme_robot.download_data <dir>` | Downloads the selected datasets and the tokenizer for offline use |
 | `slurmScript.sh` | Slurm job script: runs pre-training or fine-tuning with `torchrun` on one or more nodes |
 
@@ -38,7 +40,7 @@ Every command shows all of its options with `--help`.
 1. [Setup](#setup-on-the-cluster-once): install the packages and download the datasets on the login node.
 2. [Pre-training](#pre-training-on-a-gpu-cluster): the model learns language from a large text corpus. Result: a *base model* that continues text.
 3. [Fine-tuning](#instruction-fine-tuning): the base model learns to answer instructions or to hold a conversation.
-4. [Chat](#chatting-with-the-model-cli): try the model in the terminal.
+4. [Chat](#chatting-with-the-model-cli) or [REST API](#rest-api-openai-compatible): try the model in the terminal or use it from other programs.
 
 Each training run (pre-training or fine-tuning) gets its own folder `CHECKPOINT_ROOT/<run name>` with its checkpoints and the configuration it used (see [Run folders](#run-folders-checkpoints-resuming-configuration)). `CHECKPOINT_ROOT` defaults to `<repo>/checkpoints`.
 
@@ -486,6 +488,50 @@ A base model has never seen a conversation, so its answers in `chat` mode are of
 
 A line ending in `\` continues the message on the next line. Ctrl+C while the model is writing interrupts the answer.
 
+### REST API (OpenAI-compatible)
+
+`supreme-robot-api` serves a trained model over HTTP in the format of [OpenAI's chat completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). Every OpenAI-compatible client can then use it, for example the `openai` Python package. Like the chat, it loads the newest checkpoint of a run and picks the prompt format from the checkpoint.
+
+```bash
+uv run supreme-robot-api --run-name sft-chat            # http://127.0.0.1:8000/v1
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-needed")
+response = client.chat.completions.create(
+    model="sft-chat",                                    # any name works: there is only one model
+    messages=[{"role": "system", "content": "You are a helpful assistant."},
+              {"role": "user", "content": "Hello!"}],
+)
+print(response.choices[0].message.content)
+```
+
+Or without a client: `curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{"model": "m", "messages": [{"role": "user", "content": "Hello!"}]}'`. The interactive documentation of all endpoints is at `http://localhost:8000/docs`.
+
+| Endpoint | Meaning |
+| --- | --- |
+| `POST /v1/chat/completions` | Answer a conversation. `stream: true` sends the answer piece by piece (server-sent events) |
+| `GET /v1/models` | The one model served (its id is `--model-name`, default the run name) |
+| `GET /health` | Returns `{"status": "ok"}` while the server is running |
+
+- **Supported request fields:** `messages` (roles `system`, `developer`, `user`, `assistant`; text only), `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `stop`, `stream`, `stream_options.include_usage`, `seed`, and, beyond OpenAI's API, `top_k`. Unknown fields are ignored.
+- **Not supported:** images and other media, tools/function calling, `logprobs`, `n` > 1. There is no authentication: any API key is accepted.
+- **Prompt format** as in the chat (see [Modes](#chatting-with-the-model-cli)): `conversation` for models fine-tuned on conversations, `instruct` for models fine-tuned on instructions (only the last message is answered), `chat` for base models. `--mode` overrides it.
+- `finish_reason` is `stop` when the model ended its answer or hit a stop sequence, `length` when `max_tokens` was reached.
+- One request is answered at a time; further requests wait.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--run-name`, `--checkpoint-dir` | Slurm job ID or `local` | Which checkpoint to serve, as in the chat |
+| `--model-name` | the run name | Model id in the responses and in `/v1/models` |
+| `--mode` | from the checkpoint | `chat`, `conversation` or `instruct` |
+| `--system` | – | System prompt for requests without one |
+| `--max-tokens` | 200 | Answer length when a request doesn't set `max_tokens` |
+| `--top-k` | 50 | Sample only from the k most likely tokens (0: all); a request's `top_k` overrides it |
+| `--host` | `127.0.0.1` | `0.0.0.0` makes the server reachable from other machines |
+| `--port` | 8000 | Port |
 ### Training locally
 
 Without Slurm, training runs on one GPU (or CPU/MPS):
@@ -529,8 +575,9 @@ Fine-tuning works the same with `supreme_robot.finetune` instead of `supreme_rob
 4. [Instruction Fine-Tuning](#instruction-fine-tuning-1)
 5. [Run-Ordner: Checkpoints, Fortsetzen, Konfiguration](#run-ordner-checkpoints-fortsetzen-konfiguration)
 6. [Mit dem Modell chatten (CLI)](#mit-dem-modell-chatten-cli)
-7. [Lokal trainieren](#lokal-trainieren)
-8. [Umgebungsvariablen](#umgebungsvariablen)
+7. [REST-API (OpenAI-kompatibel)](#rest-api-openai-kompatibel)
+8. [Lokal trainieren](#lokal-trainieren)
+9. [Umgebungsvariablen](#umgebungsvariablen)
 
 ### Überblick
 
@@ -539,6 +586,7 @@ Fine-tuning works the same with `supreme_robot.finetune` instead of `supreme_rob
 | `python -m supreme_robot` (`supreme-robot`) | Pre-Training eines GPT-2- oder JENSEN-GPT-Modells auf WikiText-103, TinyStories, FineWeb-Edu oder Dolma |
 | `python -m supreme_robot.finetune` (`supreme-robot-finetune`) | Fine-Tuning eines vortrainierten Modells auf Instruktionen (Alpaca-Format) oder Konversationen (Chat-Format) |
 | `python -m supreme_robot.chat` (`supreme-robot-chat`) | Interaktiver Chat mit einem trainierten Modell im Terminal |
+| `python -m supreme_robot.api` (`supreme-robot-api`) | Stellt ein trainiertes Modell über eine OpenAI-kompatible REST-API bereit |
 | `python -m supreme_robot.download_data <dir>` | Lädt die ausgewählten Datensätze und den Tokenizer für den Offline-Betrieb herunter |
 | `slurmScript.sh` | Slurm-Jobskript: startet Pre-Training oder Fine-Tuning mit `torchrun` auf einem oder mehreren Knoten |
 
@@ -549,7 +597,7 @@ Jeder Befehl zeigt alle seine Optionen mit `--help`.
 1. [Einrichtung](#einrichtung-auf-dem-cluster-einmalig): Pakete installieren und Datensätze auf dem Login-Knoten herunterladen.
 2. [Pre-Training](#pre-training-auf-einem-gpu-cluster): Das Modell lernt Sprache aus einem großen Textkorpus. Ergebnis: ein *Basismodell*, das Text fortsetzt.
 3. [Fine-Tuning](#instruction-fine-tuning-1): Das Basismodell lernt, auf Instruktionen zu antworten oder ein Gespräch zu führen.
-4. [Chat](#mit-dem-modell-chatten-cli): Das Modell im Terminal ausprobieren.
+4. [Chat](#mit-dem-modell-chatten-cli) oder [REST-API](#rest-api-openai-kompatibel): Das Modell im Terminal ausprobieren oder aus anderen Programmen nutzen.
 
 Jeder Trainingslauf („Run“, Pre-Training oder Fine-Tuning) bekommt einen eigenen Ordner `CHECKPOINT_ROOT/<run name>` mit seinen Checkpoints und der verwendeten Konfiguration (siehe [Run-Ordner](#run-ordner-checkpoints-fortsetzen-konfiguration)). `CHECKPOINT_ROOT` ist standardmäßig `<repo>/checkpoints`.
 
@@ -999,6 +1047,50 @@ Ein Basismodell hat nie ein Gespräch gesehen, im Modus `chat` gehen seine Antwo
 
 Eine Zeile, die mit `\` endet, wird in der nächsten Zeile fortgesetzt. Strg+C während das Modell schreibt, bricht die Antwort ab.
 
+### REST-API (OpenAI-kompatibel)
+
+`supreme-robot-api` stellt ein trainiertes Modell per HTTP im Format der [Chat-Completions-API von OpenAI](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) bereit. Jeder OpenAI-kompatible Client kann es dann nutzen, zum Beispiel das Python-Paket `openai`. Wie der Chat lädt der Server den neuesten Checkpoint eines Runs und übernimmt das Prompt-Format aus dem Checkpoint.
+
+```bash
+uv run supreme-robot-api --run-name sft-chat            # http://127.0.0.1:8000/v1
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-needed")
+response = client.chat.completions.create(
+    model="sft-chat",                                    # jeder Name geht: es gibt nur ein Modell
+    messages=[{"role": "system", "content": "You are a helpful assistant."},
+              {"role": "user", "content": "Hello!"}],
+)
+print(response.choices[0].message.content)
+```
+
+Oder ohne Client: `curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{"model": "m", "messages": [{"role": "user", "content": "Hello!"}]}'`. Die interaktive Dokumentation aller Endpunkte liegt unter `http://localhost:8000/docs`.
+
+| Endpunkt | Bedeutung |
+| --- | --- |
+| `POST /v1/chat/completions` | Eine Konversation beantworten. `stream: true` schickt die Antwort stückweise (Server-Sent Events) |
+| `GET /v1/models` | Das eine bereitgestellte Modell (seine ID ist `--model-name`, standardmäßig der Run-Name) |
+| `GET /health` | Liefert `{"status": "ok"}`, solange der Server läuft |
+
+- **Unterstützte Felder der Anfrage:** `messages` (Rollen `system`, `developer`, `user`, `assistant`; nur Text), `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `stop`, `stream`, `stream_options.include_usage`, `seed` und, über die OpenAI-API hinaus, `top_k`. Unbekannte Felder werden ignoriert.
+- **Nicht unterstützt:** Bilder und andere Medien, Tools/Function Calling, `logprobs`, `n` > 1. Es gibt keine Authentifizierung: Jeder API-Key wird akzeptiert.
+- **Prompt-Format** wie im Chat (siehe [Modi](#mit-dem-modell-chatten-cli)): `conversation` für auf Konversationen feinabgestimmte Modelle, `instruct` für auf Instruktionen feinabgestimmte (nur die letzte Nachricht wird beantwortet), `chat` für Basismodelle. `--mode` überschreibt es.
+- `finish_reason` ist `stop`, wenn das Modell seine Antwort beendet hat oder eine Stoppsequenz kam, und `length`, wenn `max_tokens` erreicht wurde.
+- Anfragen werden nacheinander beantwortet; weitere Anfragen warten.
+
+| Option | Standard | Bedeutung |
+| --- | --- | --- |
+| `--run-name`, `--checkpoint-dir` | Slurm-Job-ID bzw. `local` | Welcher Checkpoint bereitgestellt wird, wie im Chat |
+| `--model-name` | der Run-Name | Modell-ID in den Antworten und in `/v1/models` |
+| `--mode` | aus dem Checkpoint | `chat`, `conversation` oder `instruct` |
+| `--system` | – | System-Prompt für Anfragen ohne einen |
+| `--max-tokens` | 200 | Antwortlänge, wenn eine Anfrage kein `max_tokens` setzt |
+| `--top-k` | 50 | Nur aus den k wahrscheinlichsten Tokens samplen (0: alle); `top_k` einer Anfrage überschreibt es |
+| `--host` | `127.0.0.1` | `0.0.0.0` macht den Server von anderen Rechnern aus erreichbar |
+| `--port` | 8000 | Port |
 ### Lokal trainieren
 
 Ohne Slurm läuft das Training auf einer GPU (oder CPU/MPS):
