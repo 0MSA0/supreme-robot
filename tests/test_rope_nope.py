@@ -5,6 +5,7 @@ import math
 import os
 import tempfile
 import unittest
+import urllib.request
 import warnings
 from pathlib import Path
 from unittest.mock import patch
@@ -376,12 +377,28 @@ class TestJensenGptRopeNope(unittest.TestCase):
                 urls.append(p.as_uri())
 
             data_dir = tmp_path / "data"
-            with patch("supreme_robot.streaming_data_loader._url_list_entries", return_value=urls):
+            seen_requests = []
+            real_urlopen = urllib.request.urlopen
+
+            def _record_urlopen(req, *args, **kwargs):
+                seen_requests.append(req)
+                return real_urlopen(req, *args, **kwargs)
+
+            with (
+                patch("supreme_robot.streaming_data_loader._url_list_entries", return_value=urls),
+                patch("supreme_robot.streaming_data_loader.urllib.request.urlopen", side_effect=_record_urlopen),
+            ):
                 out_dir = download_pretrain_dataset("dolma", str(data_dir))
                 self.assertEqual(out_dir, data_dir / "pretrain" / "dolma")
                 self.assertEqual(len(list(out_dir.glob("*.json.gz"))), 3)
+                self.assertEqual(len(seen_requests), 3)
+                for req in seen_requests:
+                    self.assertIsInstance(req, urllib.request.Request)
+                    ua = req.get_header("User-agent")
+                    self.assertTrue(ua and not ua.startswith("Python-urllib"))
                 # Second call skips already downloaded files cleanly
                 download_pretrain_dataset("dolma", str(data_dir))
+                self.assertEqual(len(seen_requests), 3)
 
             with patch.dict(os.environ, {"DATA_DIR": str(data_dir)}):
                 train_files = pretrain_files("dolma", "train")

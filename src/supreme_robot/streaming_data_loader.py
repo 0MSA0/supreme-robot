@@ -107,6 +107,9 @@ def _url_list_entries(spec):
 # stalled connection would otherwise hang forever); rerunning download_data
 # resumes, since finished files are skipped
 DOWNLOAD_TIMEOUT = 60
+# Cloudflare (which fronts olmo-data.org) blocks urllib's default
+# Python-urllib/... User-Agent with HTTP 403 (error 1010)
+DOWNLOAD_HEADERS = {"User-Agent": "supreme-robot/1.0"}
 
 
 def _download_url(url, dest):
@@ -114,8 +117,9 @@ def _download_url(url, dest):
     if dest.exists():
         return False
     part = dest.with_name(dest.name + ".part")
+    req = urllib.request.Request(url, headers=DOWNLOAD_HEADERS)
     try:
-        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as response, open(part, "wb") as out:
+        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as response, open(part, "wb") as out:
             shutil.copyfileobj(response, out)
         part.replace(dest)
     except BaseException:
